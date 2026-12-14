@@ -8,7 +8,7 @@ use std::time::Duration;
 use base64::Engine;
 use http::{HeaderName, HeaderValue};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, ClientCapabilities, ClientInfo, Implementation,
+    CallToolRequestParams, CallToolResponse, ClientCapabilities, ClientConfig, Implementation,
     ProtocolVersion,
 };
 use rmcp::transport::{
@@ -502,7 +502,7 @@ fn run_mcp_client(
             .max_sse_event_size(MAX_RESPONSE_BYTES);
         let transport =
             StreamableHttpClientTransport::with_client(reqwest::Client::new(), transport_config);
-        let info = ClientInfo::new(
+        let info = ClientConfig::new(
             ClientCapabilities::default(),
             Implementation::new("tiny-agent", "0.1.0"),
         );

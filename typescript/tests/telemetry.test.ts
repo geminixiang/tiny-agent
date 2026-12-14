@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
-import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
+import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import type { LifecycleEvent } from "../src/lifecycle.js";
 import { OpenTelemetryMonitor, createTelemetry, noTelemetry } from "../src/telemetry.js";
 
@@ -14,7 +13,7 @@ function event<T extends LifecycleEvent>(value: T) {
 
 test("projects canonical lifecycle events into startup and operation span trees", async () => {
     const exporter = new InMemorySpanExporter();
-    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+    const provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
     const monitor = new OpenTelemetryMonitor(provider.getTracer("test"), () => provider.shutdown());
 
     monitor.emit(
@@ -176,7 +175,7 @@ test("projects canonical lifecycle events into startup and operation span trees"
 
 test("records recovery as a new trace segment with the same durable operation identity", async () => {
     const exporter = new InMemorySpanExporter();
-    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+    const provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
     const monitor = new OpenTelemetryMonitor(provider.getTracer("test"), () => provider.shutdown());
 
     monitor.emit(
@@ -224,7 +223,7 @@ test("records recovery as a new trace segment with the same durable operation id
 
 test("does not export canonical answers or error messages", async () => {
     const exporter = new InMemorySpanExporter();
-    const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+    const provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
     const monitor = new OpenTelemetryMonitor(provider.getTracer("test"), () => provider.shutdown());
     monitor.emit(
         event({

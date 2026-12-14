@@ -19,21 +19,20 @@
         "test:mcp:live": "node --import tsx --test tests/mcp-github.live.ts"
     },
     "dependencies": {
-        "@modelcontextprotocol/client": "^2.0.0",
-        "@opentelemetry/api": "^1.9.0",
-        "@opentelemetry/exporter-trace-otlp-proto": "^0.222.0",
-        "@opentelemetry/resources": "^2.11.0",
-        "@opentelemetry/sdk-trace-base": "^2.11.0",
-        "@opentelemetry/sdk-trace-node": "^2.11.0"
+        "@modelcontextprotocol/client": "^2.5.0",
+        "@opentelemetry/api": "^1.10.0",
+        "@opentelemetry/exporter-trace-otlp-proto": "^0.302.0",
+        "@opentelemetry/resources": "^3.1.2",
+        "@opentelemetry/sdk-trace": "^3.1.2"
     },
     "devDependencies": {
-        "@modelcontextprotocol/node": "^2.0.0",
-        "@modelcontextprotocol/server": "^2.0.0",
-        "@types/node": "^26.0.0",
-        "oxfmt": "^0.64.0",
-        "oxlint": "^1.79.0",
-        "tsx": "^4.23.0",
-        "typescript": "^7.0.0",
-        "zod": "^4.4.3"
+        "@modelcontextprotocol/node": "^2.1.2",
+        "@modelcontextprotocol/server": "^2.5.0",
+        "@types/node": "^26.6.12",
+        "oxfmt": "^0.82.0",
+        "oxlint": "^1.97.0",
+        "tsx": "^4.23.16",
+        "typescript": "^7.0.2",
+        "zod": "^4.6.7"
     }
 }

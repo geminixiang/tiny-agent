@@ -1,8 +1,7 @@
 import { ROOT_CONTEXT, SpanStatusCode, trace, type Context, type Span, type Tracer } from "@opentelemetry/api";
 import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-proto";
 import { defaultResource, detectResources, envDetector, resourceFromAttributes } from "@opentelemetry/resources";
-import { BatchSpanProcessor } from "@opentelemetry/sdk-trace-base";
-import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
+import { BatchSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import type { LifecycleEvent, LifecycleOutcome, LifecycleSink, Usage } from "./lifecycle.js";
 
 export const noTelemetry: LifecycleSink = {
@@ -300,11 +299,10 @@ export async function createTelemetry(env: NodeJS.ProcessEnv = process.env): Pro
         const resource = defaultResource()
             .merge(detected)
             .merge(resourceFromAttributes({ "service.name": serviceName, "openinference.project.name": serviceName }));
-        const provider = new NodeTracerProvider({
+        const provider = new TracerProvider({
             resource,
-            spanProcessors: [new BatchSpanProcessor(new OTLPTraceExporter())],
+            spanProcessors: [new BatchSpanProcessor({ exporter: new OTLPTraceExporter() })],
         });
-        provider.register();
         return new OpenTelemetryMonitor(provider.getTracer("tiny-agent", "1"), () => provider.shutdown());
     } catch {
         return noTelemetry;

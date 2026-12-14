@@ -1,10 +1,9 @@
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::session::SessionFact;
 use crate::session::facts::{run_started, user_message};
 use crate::session_reducer::{
-    ConfigurationSnapshot, ConfigurationTool, OperationState, SessionState,
+    ConfigurationSnapshot, ConfigurationTool, OperationState, SessionState, sha256_digest,
 };
 use crate::{Message, UsageState};
 
@@ -32,7 +31,7 @@ pub struct SessionProjection {
 }
 
 fn digest(value: &Value) -> String {
-    format!("sha256:{:x}", Sha256::digest(canonical(value).as_bytes()))
+    sha256_digest(canonical(value).as_bytes())
 }
 
 fn canonical(value: &Value) -> String {

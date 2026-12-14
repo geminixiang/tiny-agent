@@ -9,9 +9,9 @@
         "test": "vite build"
     },
     "dependencies": {
-        "highlight.js": "^11.11.1"
+        "highlight.js": "^11.12.0"
     },
     "devDependencies": {
-        "vite": "^7.3.6"
+        "vite": "^8.4.2"
     }
 }

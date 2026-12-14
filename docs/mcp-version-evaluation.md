@@ -11,7 +11,7 @@ GitHub     → modern 2026-07-28
 Metabase   → legacy 2025-03-26
 ```
 
-TypeScript therefore uses `versionNegotiation: { mode: "auto" }`; Go uses the official Go SDK v1.7 with an adapter guard that only permits legacy initialization after an explicit `-32601` discovery response. The SDKs—not tiny-agent—own the legacy initialize handshake, protocol session, and wire codec. tiny-agent persists neither the negotiated connection nor `Mcp-Session-Id`; resume creates a new adapter connection. Python and Rust remain modern-only until their SDK migrations satisfy the existing response-bound, cancellation, and cleanup contracts.
+TypeScript therefore uses `versionNegotiation: { mode: "auto" }`; Go uses the official Go SDK v1.9 with an adapter guard that only permits legacy initialization after an explicit `-32601` discovery response. The SDKs—not tiny-agent—own the legacy initialize handshake, protocol session, and wire codec. tiny-agent persists neither the negotiated connection nor `Mcp-Session-Id`; resume creates a new adapter connection. Python and Rust remain modern-only until their SDK migrations satisfy the existing response-bound, cancellation, and cleanup contracts.
 
 The catalog keeps a closed authentication interface: ordinary `tokenEnv` sends Bearer; TypeScript and Go additionally accept `auth: { type: "metabaseApiKey", tokenEnv }` for `X-API-Key`. Literal credentials, arbitrary headers, private hostnames in the public example catalog, and interactive OAuth remain out of scope.
 

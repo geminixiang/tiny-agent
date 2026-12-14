@@ -36,7 +36,7 @@ TypeScript 是 Reference Behavior。Go、Python、Rust 現在由共享 contract 
 
 | 行為 | TypeScript | Go | Python | Rust |
 | --- | --- | --- | --- | --- |
-| Client implementation | 官方 MCP SDK v2 | 官方 Go SDK v1.7 | 官方 `mcp` v2.1.1 | 官方 `rmcp` v3.2 |
+| Client implementation | 官方 MCP SDK v2 | 官方 Go SDK v1.9 | 官方 `mcp` v2.3.0 | 官方 `rmcp` v3.13 |
 | Lifecycle mode | auto | auto | `Client(..., mode="auto")` | `ClientLifecycleMode::Auto` |
 | Modern protocol | `2026-07-28` | 同左 | 同左 | 同左 |
 | Legacy initialize | SDK-owned，支援 2025-era server | 同左 | 同左；fixture 驗證 `2025-03-26` | 同左；提供 `2025-11-25` 並驗證 server counter-select `2025-03-26` |

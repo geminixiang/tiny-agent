@@ -6,6 +6,17 @@ use sha2::{Digest, Sha256};
 
 pub type JsonObject = Map<String, Value>;
 
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+pub fn sha256_digest(bytes: &[u8]) -> String {
+    format!("sha256:{}", sha256_hex(bytes))
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionUsage {
@@ -579,8 +590,7 @@ fn configuration_digest(snapshot: &ConfigurationSnapshot) -> Result<String> {
         line: 0,
         seq: None,
     })?;
-    let digest = Sha256::digest(canonical_configuration(&value)?.as_bytes());
-    Ok(format!("sha256:{digest:x}"))
+    Ok(sha256_digest(canonical_configuration(&value)?.as_bytes()))
 }
 
 fn operation(
@@ -666,9 +676,8 @@ fn source_digest(state: &InternalState, input_id: &str) -> Result<String> {
             break;
         }
     }
-    Ok(format!(
-        "sha256:{:x}",
-        Sha256::digest(canonical_value(&Value::Array(source))?.as_bytes())
+    Ok(sha256_digest(
+        canonical_value(&Value::Array(source))?.as_bytes(),
     ))
 }
 

@@ -120,7 +120,7 @@ func TestModernStatelessMCPNegotiation(t *testing.T) {
 		case "tools/list":
 			writeRPC(w, request.ID, map[string]any{"tools": []any{map[string]any{"name": "你好", "inputSchema": map[string]any{"type": "object"}}}, "ttlMs": 1000, "cacheScope": "private"})
 		case "tools/call":
-			if r.Header.Get("Mcp-Name") != "你好" {
+			if r.Header.Get("Mcp-Name") != "=?base64?5L2g5aW9?=" {
 				t.Errorf("Mcp-Name: %q", r.Header.Get("Mcp-Name"))
 			}
 			writeRPC(w, request.ID, map[string]any{"content": []map[string]string{{"type": "text", "text": "modern"}}})
