@@ -37,14 +37,16 @@ fn assistant(state: &SessionState) -> Option<(String, Vec<Value>)> {
         _ => return None,
     };
     let entry_id = step.settled_entry_id.clone()?;
-    let message = state.transcript.iter().rev().find(|message| {
-        message.get("role").and_then(Value::as_str) == Some("assistant")
-            && message
-                .get("tool_calls")
-                .and_then(Value::as_array)
-                .is_some_and(|calls| !calls.is_empty())
-    })?;
-    Some((entry_id, message.get("tool_calls")?.as_array()?.clone()))
+    let message = state
+        .transcript
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "assistant")?;
+    let calls = message.get("tool_calls")?.as_array()?;
+    if calls.is_empty() {
+        return None;
+    }
+    Some((entry_id, calls.clone()))
 }
 
 fn call(call: &Value) -> (&str, &str, &str) {
@@ -84,36 +86,19 @@ fn interrupted(tool: &ToolCallState) -> Value {
     })
 }
 
-fn processed_calls(state: &SessionState, assistant_id: &str, calls: &[Value]) -> Vec<bool> {
-    let Some(assistant_index) = state.transcript.iter().rposition(|message| {
-        message.get("role").and_then(Value::as_str) == Some("assistant")
-            && message
-                .get("tool_calls")
-                .and_then(Value::as_array)
-                .is_some_and(|found| found == calls)
-    }) else {
-        return vec![false; calls.len()];
-    };
-    let completed = state.transcript[assistant_index + 1..]
-        .iter()
-        .take_while(|message| message.get("role").and_then(Value::as_str) == Some("tool"))
-        .filter_map(|message| message.get("tool_call_id").and_then(Value::as_str))
-        .collect::<std::collections::HashSet<_>>();
-    calls
-        .iter()
-        .map(|call| {
-            completed.contains(call.get("id").and_then(Value::as_str).unwrap_or_default())
-                || matches!(&state.operation, OperationState::Run { tool_calls, .. } if tool_calls.iter().any(|tool| tool.assistant_entry_id == assistant_id && tool.tool_call_id == call.get("id").and_then(Value::as_str).unwrap_or_default() && tool.status == "completed"))
-        })
-        .collect()
-}
-
 pub fn plan_recovery(state: &SessionState, current: &CurrentConfiguration) -> Value {
     let operation = &state.operation;
     if matches!(operation, OperationState::Idle) {
         return json!({"type":"finish","outcome":"completed","completion":"normal"});
     }
     let assistant = assistant(state);
+    let completed = state
+        .transcript
+        .iter()
+        .rev()
+        .take_while(|message| message["role"] == "tool")
+        .filter_map(|message| message["tool_call_id"].as_str())
+        .collect::<std::collections::HashSet<_>>();
     let pending = match operation {
         OperationState::Run { tool_calls, .. } => tool_calls
             .iter()
@@ -148,10 +133,9 @@ pub fn plan_recovery(state: &SessionState, current: &CurrentConfiguration) -> Va
         if let (OperationState::Run { tool_calls, .. }, Some((assistant_id, calls))) =
             (operation, &assistant)
         {
-            let processed = processed_calls(state, assistant_id, calls);
             let mut results = Vec::new();
             for (index, call) in calls.iter().enumerate() {
-                if processed[index] {
+                if completed.contains(self::call(call).0) {
                     continue;
                 }
                 match tool_calls.iter().find(|tool| {
@@ -200,15 +184,14 @@ pub fn plan_recovery(state: &SessionState, current: &CurrentConfiguration) -> Va
     if step.stop_reason.as_deref() == Some("length")
         && let Some((assistant_id, calls)) = &assistant
     {
-        let processed = processed_calls(state, assistant_id, calls);
         let results = calls
             .iter()
             .enumerate()
-            .filter(|(index, _)| !processed[*index])
+            .filter(|(_, raw)| !completed.contains(call(raw).0))
             .map(|(index, call)| synthetic(assistant_id, index, call, "truncated"))
             .collect::<Vec<_>>();
         if results.is_empty() {
-            return json!({"type":"finish","outcome":"failed","error":{"code":"model_length","message":"model response was truncated"}});
+            return json!({"type":"finish","outcome":"completed","completion":"truncated","finalEntryId":assistant_id});
         }
         return json!({"type":"appendSynthetic","results":results});
     }
@@ -219,9 +202,8 @@ pub fn plan_recovery(state: &SessionState, current: &CurrentConfiguration) -> Va
         OperationState::Run { tool_calls, .. } => tool_calls,
         _ => unreachable!(),
     };
-    let processed = processed_calls(state, assistant_id, calls);
     for (index, raw) in calls.iter().enumerate() {
-        if processed[index] {
+        if completed.contains(call(raw).0) {
             continue;
         }
         if let Some(tool) = tools.iter().find(|tool| {

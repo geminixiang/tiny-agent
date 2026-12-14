@@ -19,7 +19,7 @@ from .http import close_writer, read_http_response, remaining, wait_owned
 from .lifecycle import ExecutionLifecycle
 from .session import Session, environment_identity, uuid7
 from .session import facts as fact
-from .session.recovery import plan_recovery, synthetic_result
+from .session.recovery import plan_recovery
 from .session.reducer import SYNTHETIC_CONTENT, source_digest
 from .session.runtime import current_configuration, project_session, replay_declaration, runtime_configuration
 from .settings import DEFAULT_ENDPOINT, Settings
@@ -275,16 +275,6 @@ def provider_stop_reason(finish: object, answer: dict) -> str:
     if finish not in (None, "stop"):
         raise RuntimeError(f"Unknown provider finish_reason: {finish}")
     return "toolUse" if answer.get("tool_calls") else "stop"
-
-
-def json_object(text: object) -> dict | None:
-    if not isinstance(text, str) or not text.strip().startswith("{"):
-        return None
-    try:
-        value = json.loads(text)
-    except json.JSONDecodeError:
-        return None
-    return value if isinstance(value, dict) else None
 
 
 async def execute_bash(command: str, cancelled: asyncio.Event, timeout: float | None = None) -> str:
@@ -820,107 +810,81 @@ class Agent:
             return None
         self.recovering = True
         try:
-            return await self._resume_session()
+            return await self._drive_session()
         finally:
             self.recovering = False
 
-    async def _resume_session(self) -> str | None:
-        self._restore_projection()
-        attached: set[str] = set()
-        while self.session.load()["operation"]["kind"] != "idle":
+    async def _drive_session(self) -> str | None:
+        operation = self.session.load()["operation"]
+        operation_id = operation["operationId"]
+        if self.recovering:
+            self.lifecycle.observe({"type": "recovery.attached", "timestamp": timestamp(), "operationId": operation_id, "operationKind": operation["kind"]})
+        while True:
             state = self.session.load()
             operation = state["operation"]
-            if operation["operationId"] not in attached:
-                attached.add(operation["operationId"])
-                self.lifecycle.observe({"type": "recovery.attached", "timestamp": timestamp(), "operationId": operation["operationId"], "operationKind": operation["kind"]})
-            operation_id = state["operation"]["operationId"]
+            if operation["kind"] == "idle":
+                self._restore_projection()
+                return None
             action = plan_recovery(state, self._current_recovery_configuration())
             if action["type"] == "blocked":
                 raise RuntimeError(f"Session recovery blocked: {action['reason']}")
             if action["type"] == "closeAttempt":
-                step = state["operation"]["step"]
+                step = operation["step"]
                 self.session.append(fact.step_failed(operation_id, step["stepId"], step["attemptId"], action["error"]))
                 continue
             if action["type"] == "appendSynthetic":
                 self._append_synthetic_results(action["results"])
-                self._restore_projection()
                 continue
             if action["type"] == "startTool":
-                await self._execute_recovered_tool(operation_id, action)
-                self._restore_projection()
+                await self._execute_planned_tool(operation_id, action)
                 continue
+            self._restore_projection()
             if action["type"] == "startStep":
-                if state["operation"]["kind"] == "compaction":
-                    await self._continue_compaction(operation_id, action)
+                if operation["kind"] == "compaction":
+                    result = await self._continue_compaction(operation_id, action)
                     self._restore_projection()
-                    continue
-                answer = await self._continue_operation(operation_id, action)
-                self._restore_projection()
-                return answer
-            if action["type"] == "finish":
-                self.session.append(fact.operation_finished(operation_id, state["operation"]["kind"], action["outcome"], action.get("completion"), action.get("finalEntryId"), action.get("error")))
-                self._restore_projection()
+                    return result
+                result = await self._assistant_step(operation_id, action)
+                if result is not None:
+                    self._restore_projection()
+                    return result
                 continue
-            raise RuntimeError(f"Unknown recovery action: {action['type']}")
-
-    def _skip_tool(self, step_id: str, answer_id: str, index: int, call: dict, reason: str) -> str:
-        result_id = uuid7()
-        result = synthetic_result(answer_id, index, call, reason)
-        entry = fact.synthetic_tool_result(step_id, {**result, "resultEntryId": result_id})
-        self.session.append(entry)
-        self.messages.append(entry["entry"]["message"])
-        return result_id
+            if action["type"] != "finish":
+                raise RuntimeError(f"Unknown session action: {action['type']}")
+            self.session.append(fact.operation_finished(operation_id, operation["kind"], action["outcome"], action.get("completion"), action.get("finalEntryId"), action.get("error")))
+            if action.get("completion") == "truncated":
+                answer = next(item for item in reversed(self.messages) if item["role"] == "assistant")
+                return answer.get("content") or "Model response was truncated."
+            if action["outcome"] == "aborted" and not self.recovering:
+                return "Operation aborted."
+            return None
 
     def _append_synthetic_results(self, results: list[dict]) -> None:
         step_id = self.session.load()["operation"]["step"]["stepId"]
         self.session.append(*(fact.synthetic_tool_result(step_id, {"resultEntryId": uuid7(), **item}) for item in results))
 
-    async def _execute_recovered_tool(self, operation_id: str, action: dict) -> None:
+    async def _execute_planned_tool(self, operation_id: str, action: dict) -> None:
         state = self.session.load()
         step_id = state["operation"]["step"]["stepId"]
         tool = next((item for item in self.tools if item["function"]["name"] == action["toolName"]), None)
         if not tool:
             raise RuntimeError(f"Recovery tool unavailable: {action['toolName']}")
-        if action["mode"] == "start":
-            call = next(message for message in reversed(state["activeContext"]) if message["role"] == "assistant")["tool_calls"][action["toolIndex"]]
-            await self._execute_durable_tool(operation_id, step_id, action["assistantEntryId"], action["toolIndex"], call, tool, action["arguments"])
-            return
-        pending = next(item for item in state["operation"]["toolCalls"] if item["toolStartedId"] == action["toolStartedId"])
-        call = {"id": pending["toolCallId"]}
-        await self._execute_durable_tool(
-            operation_id,
-            step_id,
-            pending["assistantEntryId"],
-            pending["toolIndex"],
-            call,
-            tool,
-            action["arguments"],
-            pending["toolStartedId"],
-            pending["resultEntryId"],
-        )
-
-    async def _execute_durable_tool(
-        self,
-        operation_id: str,
-        step_id: str,
-        assistant_entry_id: str,
-        tool_index: int,
-        call: dict,
-        tool: dict,
-        args: dict,
-        started_id: str | None = None,
-        result_id: str | None = None,
-    ) -> tuple[dict, str, bool]:
-        name = tool["function"]["name"]
-        if started_id is None:
+        name, args, index = action["toolName"], action["arguments"], action["toolIndex"]
+        call = next(message for message in reversed(state["activeContext"]) if message["role"] == "assistant")["tool_calls"][index]
+        if action["mode"] == "replay":
+            started_id = action["toolStartedId"]
+            pending = next(item for item in state["operation"]["toolCalls"] if item["toolStartedId"] == started_id)
+            result_id = pending["resultEntryId"]
+        else:
             started_id, result_id = uuid7(), uuid7()
             replay, replay_key = replay_declaration(tool, TOOL_DEFINITIONS[1], name)
-            self.session.append(fact.tool_started(started_id, operation_id, step_id, assistant_entry_id, tool_index, call["id"], name, args, replay, replay_key, environment_identity(ROOT), result_id))
-        assert result_id is not None
+            self.session.append(
+                fact.tool_started(started_id, operation_id, step_id, action["assistantEntryId"], index, call["id"], name, args, replay, replay_key, environment_identity(ROOT), result_id)
+            )
 
         started = time.monotonic()
         physical_attempt_id = uuid7()
-        parent_attempt_id = self.session.load()["operation"].get("step", {}).get("attemptId", "")
+        parent_attempt_id = state["operation"]["step"]["attemptId"]
         self.lifecycle.observe(
             {
                 "type": "tool.started",
@@ -973,10 +937,6 @@ class Agent:
                 "ok": ok,
             }
         )
-        return message, result_id, aborted
-
-    async def _continue_operation(self, operation_id: str, action: dict) -> str:
-        return await self._run_operation(operation_id, action["contextThroughEntryId"], action)
 
     async def call_model(self, messages: list[dict], tools: list | None, cancelled: asyncio.Event) -> tuple[dict, dict, str]:
         started = time.monotonic()
@@ -1027,94 +987,64 @@ class Agent:
             raise RuntimeError("Session is required")
         if await self._auto_compact():
             return "Operation aborted."
-        user = {"role": "user", "content": text}
         user_id, operation_id = uuid7(), uuid7()
         self.session.append(
             fact.user_message(user_id, text),
             fact.run_started(operation_id, user_id),
         )
-        self.messages.append(user)
-        context_id = user_id
-        return await self._run_operation(operation_id, context_id)
+        return await self._drive_session()
 
-    async def _run_operation(self, operation_id: str, context_id: str, next_step: dict | None = None) -> str:
+    async def _assistant_step(self, operation_id: str, action: dict) -> str | None:
         model_tools = [{"type": tool["type"], "function": tool["function"]} for tool in self.tools]
-        while True:
-            if next_step:
-                step_id, attempt_id = self._attempt(operation_id, next_step["contextThroughEntryId"], attempt=next_step["attempt"], step_id=next_step.get("stepId"))
-                context_id, next_step = next_step["contextThroughEntryId"], None
-            else:
-                step_id, attempt_id = self._attempt(operation_id, context_id)
-            cancelled = self.begin(operation_id, "model")
-            try:
-                answer, usage, stop_reason = await self.call_model(self.messages, model_tools, cancelled)
-            except asyncio.CancelledError:
-                aborted = self._is_aborted(operation_id, cancelled)
-                self.end()
-                if not aborted:
-                    raise
-                self.session.append(fact.step_failed(operation_id, step_id, attempt_id, {"code": "aborted", "message": "Operation aborted"}))
-                self._finish(operation_id, "aborted")
-                return "Operation aborted."
-            except Exception as error:
-                aborted = self._is_aborted(operation_id, cancelled)
-                self.end()
-                code = "aborted" if aborted else "model_error"
-                message = "Operation aborted" if aborted else str(error)
-                self.session.append(fact.step_failed(operation_id, step_id, attempt_id, {"code": code, "message": message}))
-                self._finish(operation_id, "aborted" if aborted else "failed", error=None if aborted else error)
-                if aborted:
-                    return "Operation aborted."
-                raise
-            answer_id = uuid7()
-            committed = self.session.append_if_active(
-                operation_id,
-                cancelled,
-                fact.assistant_message(answer_id, step_id, attempt_id, stop_reason, answer),
-                fact.usage_fact(operation_id, attempt_id, usage),
-            )
+        step_id, attempt_id = self._attempt(operation_id, action["contextThroughEntryId"], attempt=action["attempt"], step_id=action.get("stepId"))
+        cancelled = self.begin(operation_id, "model")
+        try:
+            answer, usage, stop_reason = await self.call_model(self.messages, model_tools, cancelled)
+        except asyncio.CancelledError:
+            aborted = self._is_aborted(operation_id, cancelled)
             self.end()
-            if committed is None:
-                self._fail_aborted_attempt(operation_id, step_id, attempt_id, cancelled, usage)
-                self._finish(operation_id, "aborted")
+            if not aborted:
+                raise
+            self.session.append(fact.step_failed(operation_id, step_id, attempt_id, {"code": "aborted", "message": "Operation aborted"}))
+            self._finish(operation_id, "aborted")
+            return "Operation aborted."
+        except Exception as error:
+            aborted = self._is_aborted(operation_id, cancelled)
+            self.end()
+            code = "aborted" if aborted else "model_error"
+            message = "Operation aborted" if aborted else str(error)
+            self.session.append(fact.step_failed(operation_id, step_id, attempt_id, {"code": code, "message": message}))
+            self._finish(operation_id, "aborted" if aborted else "failed", error=None if aborted else error)
+            if aborted:
                 return "Operation aborted."
-            self.add_usage(usage)
-            self.messages.append(answer)
-            context_id = answer_id
-            calls = answer.get("tool_calls", [])
-            if stop_reason == "length":
-                if not calls:
-                    error = RuntimeError("Model response was truncated")
-                    self._finish(operation_id, "failed", error=error)
-                    return "Model response was truncated."
-                for index, call in enumerate(calls):
-                    self._skip_tool(step_id, answer_id, index, call, "truncated")
-                self._finish(operation_id, "completed", answer_id, "truncated")
-                return answer.get("content") or "Model response was truncated."
+            raise
+        answer_id = uuid7()
+        committed = self.session.append_if_active(
+            operation_id,
+            cancelled,
+            fact.assistant_message(answer_id, step_id, attempt_id, stop_reason, answer),
+            fact.usage_fact(operation_id, attempt_id, usage),
+        )
+        self.end()
+        if committed is None:
+            self._fail_aborted_attempt(operation_id, step_id, attempt_id, cancelled, usage)
+            self._finish(operation_id, "aborted")
+            return "Operation aborted."
+        calls = answer.get("tool_calls", [])
+        if stop_reason == "length":
             if not calls:
-                content = answer.get("content") or ""
-                if not content.strip():
-                    error = RuntimeError("Model returned an empty response")
-                    self._finish(operation_id, "failed", error=error)
-                    raise error
-                self._finish(operation_id, "completed", answer_id, "normal")
-                return content
-            for index, call in enumerate(calls):
-                name = call["function"]["name"]
-                args = json_object(call["function"].get("arguments"))
-                tool = next((item for item in self.tools if item["function"]["name"] == name), None)
-                if args is None or not tool:
-                    reason = "invalidArguments" if args is None else "unknownTool"
-                    context_id = self._skip_tool(step_id, answer_id, index, call, reason)
-                    continue
-                result, context_id, aborted = await self._execute_durable_tool(operation_id, step_id, answer_id, index, call, tool, args)
-                self.messages.append(result)
-                if not aborted:
-                    continue
-                for pending_index, pending in enumerate(calls[index + 1 :], index + 1):
-                    self._skip_tool(step_id, answer_id, pending_index, pending, "aborted")
-                self._finish(operation_id, "aborted")
-                return "Operation aborted."
+                error = RuntimeError("Model response was truncated")
+                self._finish(operation_id, "failed", error=error)
+                return "Model response was truncated."
+            return None
+        if not calls:
+            content = answer.get("content") or ""
+            if not content.strip():
+                error = RuntimeError("Model returned an empty response")
+                self._finish(operation_id, "failed", error=error)
+                raise error
+            self._finish(operation_id, "completed", answer_id, "normal")
+            return content
 
     async def _auto_compact(self) -> bool:
         """Returns True when Esc aborted the automatic compaction, so the new prompt is not accepted."""
@@ -1159,15 +1089,7 @@ class Agent:
                 source_digest(durable_source),
             )
         )
-        result = await self._continue_compaction(
-            operation_id,
-            {
-                "attempt": 1,
-                "contextThroughEntryId": input_through_id,
-            },
-        )
-        self._restore_projection()
-        return result
+        return await self._drive_session()
 
     async def _continue_compaction(self, operation_id: str, action: dict) -> str:
         state = self.session.load()

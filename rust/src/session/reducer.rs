@@ -1417,8 +1417,14 @@ fn validate_completed_operation(
         .as_ref()
         .and_then(|attempt_id| state.attempts.get(attempt_id));
     if found.kind == "run" {
+        let truncated = match record.get("completion").and_then(Value::as_str) {
+            Some("normal") => false,
+            Some("truncated") => true,
+            _ => return fail(CorruptionCode::InvalidFact, line, Some(seq)),
+        };
         if info.entry.get("type").and_then(Value::as_str) != Some("message")
-            || info.entry.get("stopReason").and_then(Value::as_str) != Some("stop")
+            || info.entry.get("stopReason").and_then(Value::as_str)
+                != Some(if truncated { "length" } else { "stop" })
             || !attempt.is_some_and(|attempt| {
                 !attempt.failed
                     && attempt.closed
@@ -1430,10 +1436,17 @@ fn validate_completed_operation(
         }
         let message = parse_message(info.entry.get("message").unwrap(), line, seq)?;
         if message.get("role").and_then(Value::as_str) != Some("assistant")
-            || message
-                .get("content")
-                .and_then(Value::as_str)
-                .is_none_or(|content| content.trim().is_empty())
+            || if truncated {
+                message
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+            } else {
+                message
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .is_none_or(|content| content.trim().is_empty())
+            }
             || matches!(&state.public.operation, OperationState::Run { tool_calls, .. } if tool_calls.iter().any(|tool| tool.status == "pending"))
         {
             return fail(CorruptionCode::InvalidTranscript, line, Some(seq));

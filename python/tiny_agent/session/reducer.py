@@ -763,4 +763,4 @@ def reduce_session(data: bytes) -> dict[str, Any]:
         for fact in transaction:
             apply_fact(state, fact, index)
         validate_transcript(state["transcript"], index, state["nextSeq"] - 1)
-    return {key: state[key] for key in ("header", "transcript", "activeContext", "usage", "operation", "repairedLength")}
+    return {key: state[key] for key in ("header", "transcript", "activeContext", "usage", "operation", "repairedLength", "activeContextThroughEntryId")}

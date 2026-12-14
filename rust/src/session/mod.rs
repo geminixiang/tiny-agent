@@ -218,11 +218,7 @@ impl Session {
         append_locked(&mut inner, facts)
     }
 
-    pub fn append_unless_abort_requested(
-        &self,
-        facts: Vec<SessionFact>,
-        aborted_facts: Vec<SessionFact>,
-    ) -> Result<bool, String> {
+    pub fn append_unless_abort_requested(&self, facts: Vec<SessionFact>) -> Result<bool, String> {
         let mut inner = self.inner.lock().unwrap();
         let aborted = matches!(
             inner.state.operation,
@@ -235,9 +231,6 @@ impl Session {
             }
         );
         if aborted {
-            if !aborted_facts.is_empty() {
-                append_locked(&mut inner, aborted_facts)?;
-            }
             return Ok(false);
         }
         append_locked(&mut inner, facts)?;

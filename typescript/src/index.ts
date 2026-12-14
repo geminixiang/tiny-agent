@@ -22,7 +22,6 @@ import {
     executeDurableTool,
     toolDefinitions,
     type Tool,
-    type ToolArgs,
     type ToolEvent,
 } from "./tools.js";
 
@@ -206,14 +205,6 @@ function validateRunResponse<T extends { message: Message; stopReason: StopReaso
     return response;
 }
 
-function parseToolArgs(value: string): ToolArgs {
-    const args: unknown = JSON.parse(value);
-    if (args === null || typeof args !== "object" || Array.isArray(args)) {
-        throw Error("tool arguments must be a JSON object");
-    }
-    return args as ToolArgs;
-}
-
 type ActiveOperation = {
     controller: AbortController;
     phase: "model" | "tool" | "compact";
@@ -221,25 +212,6 @@ type ActiveOperation = {
     toolCallId?: string;
     abortPersisted: boolean;
     aborting?: Promise<void>;
-};
-
-type DurableToolCall = {
-    operationId: string;
-    stepId: string;
-    parentAttemptId: string;
-    assistantEntryId: string;
-    toolIndex: number;
-    toolCallId: string;
-    tool: Tool;
-    args: ToolArgs;
-    environmentIdentity: string;
-    recovery: boolean;
-} & ({ mode: "start" } | { mode: "replay"; toolStartedId: string; resultEntryId: string });
-
-type DurableToolResult = {
-    message: Message;
-    resultEntryId: string;
-    aborted: boolean;
 };
 
 // Compact before a new prompt once the latest model request used this many prompt tokens.
@@ -354,20 +326,25 @@ ${list}
         }
     }
     async resumeSession() {
-        if (!this.session) return;
-        let recoveryError: Error | undefined;
-        const attached = new Set<string>();
+        if (this.session) await this.driveSession(true);
+    }
+    private async driveSession(recovery: boolean): Promise<string> {
+        if (!this.session) throw Error("Session is required");
+        const configuration = buildConfiguration(this.systemPrompt, this.tools);
+        let result = "";
+        let failure: Error | undefined;
+        let attached = false;
         for (;;) {
             const state = await this.session.load();
             this.restoreState(state);
             if (state.operation.kind === "idle") {
                 await this.restoreLatestCacheHitRate();
-                if (recoveryError) throw recoveryError;
-                return;
+                if (failure) throw failure;
+                return result;
             }
             const operation = state.operation;
-            if (!attached.has(operation.operationId)) {
-                attached.add(operation.operationId);
+            if (recovery && !attached) {
+                attached = true;
                 this.lifecycle.observe({
                     type: "recovery.attached",
                     timestamp: new Date().toISOString(),
@@ -376,11 +353,10 @@ ${list}
                 });
             }
 
-            const configuration = buildConfiguration(this.systemPrompt, this.tools);
             const current = currentConfiguration(
                 configuration,
                 this.tools,
-                await environmentIdentity(state.header.cwd),
+                recovery ? await environmentIdentity(state.header.cwd) : state.header.environmentIdentity,
             );
             const plan = planRecovery(state, current);
             const operationId = operation.operationId;
@@ -395,6 +371,21 @@ ${list}
                 continue;
             }
             if (plan.type === "finish") {
+                if (operation.kind === "run" && plan.outcome === "completed") {
+                    const answer = this.messages.findLast((message) => message.role === "assistant");
+                    result = answer?.content ?? "";
+                    if (plan.completion === "truncated") result = result.trim() || "Model output was truncated.";
+                    if (!result.trim()) {
+                        const message = `Model returned an empty response (finish_reason: ${operation.step?.stopReason}).`;
+                        await this.session.append(
+                            fact.operationFinished(operationId, "run", "failed", {
+                                error: { code: "empty_response", message },
+                            }),
+                        );
+                        throw Error(message);
+                    }
+                }
+                if (plan.outcome === "aborted") result = "Operation aborted.";
                 await this.session.append(fact.operationFinished(operationId, operation.kind, plan.outcome, plan));
                 continue;
             }
@@ -409,16 +400,12 @@ ${list}
                 continue;
             }
             if (plan.type === "startTool") {
-                await this.executeRecoveryTool(state, plan);
+                await this.executePlannedTool(state, plan, recovery);
                 continue;
             }
 
             if (operation.kind === "compaction") {
-                try {
-                    await this.continueCompaction(operationId, plan, configuration);
-                } catch (error) {
-                    recoveryError = error instanceof Error ? error : Error(String(error));
-                }
+                result = await this.continueCompaction(operationId, plan, configuration);
                 continue;
             }
 
@@ -435,8 +422,9 @@ ${list}
                     configuration,
                 }),
             );
+            let response: Awaited<ReturnType<Agent["callModel"]>> | undefined;
             try {
-                const response = validateRunResponse(
+                response = validateRunResponse(
                     await this.runModelRequest(
                         this.messages,
                         toolDefinitions(this.tools),
@@ -446,23 +434,25 @@ ${list}
                         attemptId,
                     ),
                 );
-                if (!response) continue;
-                const assistantEntryId = this.session.allocateId();
-                await this.session.append([
-                    fact.assistantMessage(assistantEntryId, stepId, attemptId, response.stopReason, response.message),
-                    fact.usageFact(operationId, attemptId, response.usage),
-                ]);
-                this.setLatestCacheHitRate(response.usage);
             } catch (error) {
-                recoveryError = error instanceof Error ? error : Error(String(error));
-                await this.session.append([
+                failure = error instanceof Error ? error : Error(String(error));
+                const reason = { code: "model_error", message: failure.message };
+                const facts = [
                     ...usageFactIfModelError(error, operationId, attemptId),
-                    fact.stepFailed(operationId, stepId, attemptId, {
-                        code: "model_error",
-                        message: recoveryError.message,
-                    }),
-                ]);
+                    fact.stepFailed(operationId, stepId, attemptId, reason),
+                ];
+                if (!recovery) facts.push(fact.operationFinished(operationId, "run", "failed", { error: reason }));
+                await this.session.append(facts);
+                continue;
             }
+            if (!response) continue;
+            const { message: answer, usage, stopReason } = response;
+            const assistantEntryId = this.session.allocateId();
+            await this.session.append([
+                fact.assistantMessage(assistantEntryId, stepId, attemptId, stopReason, answer),
+                fact.usageFact(operationId, attemptId, usage),
+            ]);
+            this.setLatestCacheHitRate(usage);
         }
     }
     private restoreState(state: Awaited<ReturnType<SessionStore["load"]>>) {
@@ -497,77 +487,46 @@ ${list}
             return;
         }
     }
-    private async executeRecoveryTool(
+    private async executePlannedTool(
         state: Awaited<ReturnType<SessionStore["load"]>>,
         plan: Extract<ReturnType<typeof planRecovery>, { type: "startTool" }>,
+        recovery: boolean,
     ) {
         if (!this.session || state.operation.kind !== "run" || !state.operation.step) return;
         const tool = expect(
             this.tools.find((candidate) => candidate.name === plan.toolName),
             `Missing recovery tool: ${plan.toolName}`,
         );
-        const call = {
-            operationId: state.operation.operationId,
-            stepId: state.operation.step.stepId,
-            parentAttemptId: state.operation.step.attemptId,
-            recovery: true,
-            assistantEntryId: plan.assistantEntryId,
-            toolIndex: plan.toolIndex,
-            tool,
-            args: plan.arguments,
-            environmentIdentity: state.header.environmentIdentity,
-        };
-        if (plan.mode === "start") {
-            await this.executeDurableToolCall({
-                ...call,
-                mode: "start",
-                toolCallId: this.currentRecoveryToolCallId(state, plan.assistantEntryId, plan.toolIndex),
-            });
-            return;
-        }
-        const toolStartedId = expect(plan.toolStartedId, "Replay plan is missing its durable tool identity");
-        const pending = expect(
-            state.operation.toolCalls.find((candidate) => candidate.toolStartedId === toolStartedId),
-            `Missing pending recovery tool call: ${toolStartedId}`,
-        );
-        await this.executeDurableToolCall({
-            ...call,
-            mode: "replay",
-            toolCallId: pending.toolCallId,
-            toolStartedId,
-            resultEntryId: pending.resultEntryId,
-        });
-    }
-    private currentRecoveryToolCallId(
-        state: Awaited<ReturnType<SessionStore["load"]>>,
-        assistantEntryId: string,
-        toolIndex: number,
-    ) {
-        if (state.operation.kind !== "run" || state.operation.step?.settledEntryId !== assistantEntryId)
-            throw Error(`Recovery assistant is not the current settled step: ${assistantEntryId}`);
+        const session = this.session;
+        const { operationId, step } = state.operation;
+        const { stepId, attemptId: parentAttemptId } = step;
+        const { assistantEntryId, toolIndex, arguments: args } = plan;
         const assistant = state.transcript.findLast((message) => message.role === "assistant");
         const call = assistant?.role === "assistant" ? assistant.tool_calls?.[toolIndex] : undefined;
-        return expect(call, `Missing recovery tool call ${assistantEntryId}:${toolIndex}`).id;
-    }
-    private async executeDurableToolCall(call: DurableToolCall): Promise<DurableToolResult> {
-        if (!this.session) throw Error("Session is required");
-        const session = this.session;
-        const toolStartedId = call.mode === "start" ? session.allocateId() : call.toolStartedId;
-        const resultEntryId = call.mode === "start" ? session.allocateId() : call.resultEntryId;
+        const toolCallId = expect(call, "Missing planned tool call").id;
+        const pending =
+            plan.mode === "replay"
+                ? expect(
+                      state.operation.toolCalls.find((item) => item.toolStartedId === plan.toolStartedId),
+                      "Missing pending replay",
+                  )
+                : undefined;
+        const toolStartedId = pending?.toolStartedId ?? session.allocateId();
+        const resultEntryId = pending?.resultEntryId ?? session.allocateId();
         const executionAttemptId = session.allocateId();
-        if (call.mode === "start") {
+        if (!pending) {
             await session.append(
                 fact.toolStarted({
                     id: toolStartedId,
-                    operationId: call.operationId,
-                    stepId: call.stepId,
-                    assistantEntryId: call.assistantEntryId,
-                    toolIndex: call.toolIndex,
-                    toolCallId: call.toolCallId,
-                    toolName: call.tool.name,
-                    arguments: call.args,
-                    replay: durableToolReplay(call.tool),
-                    environmentIdentity: call.environmentIdentity,
+                    operationId,
+                    stepId,
+                    assistantEntryId,
+                    toolIndex,
+                    toolCallId,
+                    toolName: tool.name,
+                    arguments: args,
+                    replay: durableToolReplay(tool),
+                    environmentIdentity: state.header.environmentIdentity,
                     resultEntryId,
                 }),
             );
@@ -576,21 +535,21 @@ ${list}
         this.lifecycle.observe({
             type: "tool.started",
             timestamp: new Date().toISOString(),
-            operationId: call.operationId,
-            stepId: call.stepId,
+            operationId,
+            stepId,
             attemptId: executionAttemptId,
-            parentAttemptId: call.parentAttemptId,
+            parentAttemptId,
             toolStartedId,
-            recovery: call.recovery,
-            toolCallId: call.toolCallId,
-            tool: call.tool.name,
+            recovery,
+            toolCallId,
+            tool: tool.name,
         });
-        this.onTool({ phase: "start", name: call.tool.name, args: call.args });
-        const active = this.beginOperation("tool", call.operationId, call.toolCallId);
+        this.onTool({ phase: "start", name: tool.name, args: args });
+        const active = this.beginOperation("tool", operationId, toolCallId);
         let content: string;
         let ok = false;
         try {
-            content = await executeDurableTool(call.tool, call.args, active.controller.signal);
+            content = await executeDurableTool(tool, args, active.controller.signal);
             ok = true;
         } catch (error) {
             content = `Error: ${error instanceof Error ? error.message : String(error)}`;
@@ -600,20 +559,19 @@ ${list}
             content = SYNTHETIC_CONTENT.interrupted;
             ok = false;
         }
-        this.onTool({ phase: "end", name: call.tool.name, args: call.args, result: content });
+        this.onTool({ phase: "end", name: tool.name, args, result: content });
 
-        const message: Message = { role: "tool", tool_call_id: call.toolCallId, content };
+        const message: Message = { role: "tool", tool_call_id: toolCallId, content };
         await session.append(
             fact.toolResult({
                 id: resultEntryId,
-                stepId: call.stepId,
+                stepId,
                 toolStartedId,
-                toolName: call.tool.name,
+                toolName: tool.name,
                 message,
                 outcome: aborted ? "interrupted" : ok ? "success" : "error",
             }),
         );
-        return { message, resultEntryId, aborted };
     }
     async callModel(messages = this.messages, tools: unknown = toolDefinitions(this.tools), signal?: AbortSignal) {
         const key = requireOpenRouterApiKey();
@@ -665,137 +623,7 @@ ${list}
         if (await this.autoCompact()) return "Operation aborted.";
         const accepted = runFacts(session, text);
         await session.append(accepted.facts);
-        const user: Message = { role: "user", content: text };
-        this.messages.push(user);
-        const operationId = accepted.operationId;
-        let contextThroughEntryId = accepted.inputEntryId;
-        const configuration = buildConfiguration(this.systemPrompt, this.tools);
-        const finish = (
-            outcome: "completed" | "aborted" | "failed",
-            extra: Parameters<typeof fact.operationFinished>[3] = {},
-        ) => session.append(fact.operationFinished(operationId, "run", outcome, extra));
-        for (;;) {
-            const stepId = session.allocateId();
-            const attemptId = session.allocateId();
-            await session.append(
-                fact.stepAttempt({
-                    operationId,
-                    stepId,
-                    attemptId,
-                    stepKind: "assistant",
-                    attempt: 1,
-                    contextThroughEntryId,
-                    configuration,
-                }),
-            );
-            let response: Awaited<ReturnType<Agent["callModel"]>> | undefined;
-            try {
-                response = validateRunResponse(
-                    await this.runModelRequest(
-                        this.messages,
-                        toolDefinitions(this.tools),
-                        "model",
-                        operationId,
-                        stepId,
-                        attemptId,
-                    ),
-                );
-            } catch (error) {
-                const message = error instanceof Error ? error.message : String(error);
-                await session.append([
-                    ...usageFactIfModelError(error, operationId, attemptId),
-                    fact.stepFailed(operationId, stepId, attemptId, { code: "model_error", message }),
-                    fact.operationFinished(operationId, "run", "failed", { error: { code: "model_error", message } }),
-                ]);
-                throw error;
-            }
-            if (!response) {
-                await finish("aborted");
-                return "Operation aborted.";
-            }
-            const { message: answer, usage, stopReason } = response;
-            const assistantEntryId = session.allocateId();
-            await session.append([
-                fact.assistantMessage(assistantEntryId, stepId, attemptId, stopReason, answer),
-                fact.usageFact(operationId, attemptId, usage),
-            ]);
-            this.setLatestCacheHitRate(usage);
-            this.messages.push(answer);
-            contextThroughEntryId = assistantEntryId;
-            if (!answer.tool_calls?.length) {
-                if (!answer.content?.trim()) {
-                    const message = `Model returned an empty response (finish_reason: ${stopReason}).`;
-                    await finish("failed", { error: { code: "empty_response", message } });
-                    throw Error(message);
-                }
-                await finish("completed", {
-                    completion: "normal",
-                    finalEntryId: assistantEntryId,
-                });
-                return answer.content;
-            }
-            for (let i = 0; i < answer.tool_calls.length; i++) {
-                const call = answer.tool_calls[i];
-                let args: ToolArgs = {};
-                const tool = this.tools.find((candidate) => candidate.name === call.function.name);
-                const synthetic = async (reason: "invalidArguments" | "unknownTool" | "truncated" | "aborted") => {
-                    const id = session.allocateId();
-                    const content = SYNTHETIC_CONTENT[reason];
-                    await session.append(
-                        fact.syntheticToolResult(stepId, {
-                            resultEntryId: id,
-                            assistantEntryId,
-                            toolIndex: i,
-                            toolCallId: call.id,
-                            toolName: call.function.name,
-                            reason,
-                            content,
-                        }),
-                    );
-                    this.messages.push({ role: "tool", tool_call_id: call.id, content });
-                    contextThroughEntryId = id;
-                };
-                if (stopReason === "length") {
-                    await synthetic("truncated");
-                    continue;
-                }
-                try {
-                    args = parseToolArgs(call.function.arguments);
-                } catch {
-                    await synthetic("invalidArguments");
-                    continue;
-                }
-                if (!tool) {
-                    await synthetic("unknownTool");
-                    continue;
-                }
-                const result = await this.executeDurableToolCall({
-                    mode: "start",
-                    operationId,
-                    stepId,
-                    parentAttemptId: attemptId,
-                    recovery: false,
-                    assistantEntryId,
-                    toolIndex: i,
-                    toolCallId: call.id,
-                    tool,
-                    args,
-                    environmentIdentity: (await session.load()).header.environmentIdentity,
-                });
-                this.messages.push(result.message);
-                contextThroughEntryId = result.resultEntryId;
-                if (!result.aborted) continue;
-                for (let pendingIndex = i + 1; pendingIndex < answer.tool_calls.length; pendingIndex++) {
-                    i = pendingIndex;
-                    await synthetic("aborted");
-                }
-                await finish("aborted");
-                return "Operation aborted.";
-            }
-            if (stopReason !== "length") continue;
-            await finish("completed", { completion: "truncated", finalEntryId: assistantEntryId });
-            return answer.content?.trim() || "Model output was truncated.";
-        }
+        return this.driveSession(false);
     }
     /** Returns true when Esc aborted the automatic compaction, so the new prompt is not accepted. */
     private async autoCompact() {
@@ -836,14 +664,7 @@ ${list}
                 sourceDigest: sourceDigest(source),
             }),
         );
-        const result = await this.continueCompaction(
-            operationId,
-            { type: "startStep", stepKind: "compaction", attempt: 1, contextThroughEntryId: inputThroughEntryId },
-            buildConfiguration(this.systemPrompt, this.tools),
-        );
-        this.restoreState(await this.session.load());
-        await this.restoreLatestCacheHitRate();
-        return result;
+        return this.driveSession(false);
     }
 
     private async continueCompaction(

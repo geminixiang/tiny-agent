@@ -1099,59 +1099,29 @@ func (a *Agent) runAgentLoop(input string) (string, error) {
 	if a.autoCompact() {
 		return "Operation aborted.", nil
 	}
-	user := Message{Role: "user", Content: text(input)}
-	run, err := a.startDurableRun(input)
-	if err != nil {
-		return "", err
-	}
-	a.Messages = append(a.Messages, user)
-	for {
-		if err := a.startAttempt(&run, "assistant", 1); err != nil {
-			return "", err
-		}
-		response, err := a.executeAssistantStep(&run)
-		if errors.Is(err, context.Canceled) {
-			return "Operation aborted.", nil
-		}
+	if a.Session == nil {
+		now := time.Now()
+		id := uuid7(now)
+		data, err := encodeSessionHeader(now, id)
 		if err != nil {
 			return "", err
 		}
-		answer := response.Message
-		a.Messages = append(a.Messages, answer)
-		if response.StopReason == "stop" {
-			return value(answer.Content), nil
+		state, err := reduceSession(data)
+		if err != nil {
+			return "", err
 		}
-		if response.StopReason == "length" {
-			for index, call := range answer.ToolCalls {
-				if err := a.appendSynthetic(&run, index, call, "truncated"); err != nil {
-					return "", err
-				}
-			}
-			return "", errors.New("Model response reached the token limit")
-		}
-		for index, call := range answer.ToolCalls {
-			args, err := decodeToolArguments(call.Function.Arguments)
-			if err != nil {
-				if err := a.appendSynthetic(&run, index, call, "invalidArguments"); err != nil {
-					return "", err
-				}
-				continue
-			}
-			selected := findTool(a.Tools, call.Function.Name)
-			if selected == nil {
-				if err := a.appendSynthetic(&run, index, call, "unknownTool"); err != nil {
-					return "", err
-				}
-				continue
-			}
-			if err := a.executeDurableTool(&run, index, call, selected, args, nil); err != nil {
-				if errors.Is(err, context.Canceled) {
-					return "Operation aborted.", nil
-				}
-				return "", err
-			}
-		}
+		a.Session = &SessionStore{ID: id, data: data, state: state}
 	}
+	if _, err := a.startDurableRun(input); err != nil {
+		return "", err
+	}
+	if err := a.driveSession(); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return "Operation aborted.", nil
+		}
+		return "", err
+	}
+	return value(a.Messages[len(a.Messages)-1].Content), nil
 }
 
 // autoCompact returns true when Esc aborted the automatic compaction, so the new prompt is not accepted.
@@ -1203,17 +1173,10 @@ func (a *Agent) compact() (string, error) {
 	if err := a.Session.Commit([]map[string]any{started}); err != nil {
 		return "", err
 	}
-	run := durableRun{OperationID: operationID, ContextEntryID: inputID, Attempt: 1}
-	if err := a.startAttempt(&run, "compaction", 1); err != nil {
-		return "", err
-	}
-	if err := a.executeCompaction(run); err != nil {
+	if err := a.driveSession(); err != nil {
 		if errors.Is(err, context.Canceled) {
 			return compactionAborted, nil
 		}
-		return "", err
-	}
-	if err := a.projectSession(); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("Compacted %d messages (kept last %d).", len(compacted), len(retained)), nil

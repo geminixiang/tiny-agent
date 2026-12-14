@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"sort"
 )
 
@@ -27,18 +26,22 @@ func currentToolByName(current currentConfiguration, name string) *currentTool {
 	return nil
 }
 
-func recoveryAssistant(state sessionState) (string, []any, bool) {
+func recoveryAssistant(state sessionState) (string, []any, map[string]bool) {
 	if state.Operation.Kind != "run" || state.Operation.Step == nil || state.Operation.Step.SettledEntryID == "" {
-		return "", nil, false
+		return "", nil, nil
 	}
+	completed := map[string]bool{}
 	for index := len(state.Transcript) - 1; index >= 0; index-- {
 		message := state.Transcript[index]
-		calls, ok := message["tool_calls"].([]any)
-		if message["role"] == "assistant" && ok && len(calls) > 0 {
-			return state.Operation.Step.SettledEntryID, calls, true
+		calls, _ := message["tool_calls"].([]any)
+		if message["role"] == "assistant" {
+			return state.Operation.Step.SettledEntryID, calls, completed
+		}
+		if id, ok := message["tool_call_id"].(string); ok {
+			completed[id] = true
 		}
 	}
-	return "", nil, false
+	return "", nil, nil
 }
 
 func recoveryCall(call any) (string, string, string) {
@@ -74,7 +77,7 @@ func planRecovery(state sessionState, current currentConfiguration) recoveryPlan
 		return recoveryPlan{"type": "finish", "outcome": "completed", "completion": "normal"}
 	}
 
-	assistantID, calls, hasAssistant := recoveryAssistant(state)
+	assistantID, calls, completed := recoveryAssistant(state)
 	pending := []sessionToolState{}
 	if operation.Kind == "run" {
 		for _, tool := range operation.ToolCalls {
@@ -87,7 +90,7 @@ func planRecovery(state sessionState, current currentConfiguration) recoveryPlan
 		if operation.Step != nil && operation.Step.Status == "attempting" {
 			return recoveryPlan{"type": "closeAttempt", "error": map[string]any{"code": "aborted", "message": "Operation aborted"}}
 		}
-		if operation.Kind == "run" && hasAssistant {
+		if operation.Kind == "run" && len(calls) > 0 {
 			started := map[int]sessionToolState{}
 			for _, tool := range operation.ToolCalls {
 				if tool.AssistantEntryID == assistantID {
@@ -96,10 +99,10 @@ func planRecovery(state sessionState, current currentConfiguration) recoveryPlan
 			}
 			results := []any{}
 			for index, raw := range calls {
-				if state.resultPairs[fmt.Sprintf("%s:%d", assistantID, index)] {
+				callID, name, _ := recoveryCall(raw)
+				if completed[callID] {
 					continue
 				}
-				callID, name, _ := recoveryCall(raw)
 				tool, exists := started[index]
 				if exists && tool.Status == "pending" {
 					results = append(results, interruptedResult(tool))
@@ -137,13 +140,13 @@ func planRecovery(state sessionState, current currentConfiguration) recoveryPlan
 	if operation.Kind == "compaction" {
 		return recoveryPlan{"type": "finish", "outcome": "completed", "finalEntryId": operation.ResultEntryID}
 	}
-	if step.StopReason == "length" && hasAssistant {
+	if step.StopReason == "length" && len(calls) > 0 {
 		results := []any{}
 		for index, raw := range calls {
-			if state.resultPairs[fmt.Sprintf("%s:%d", assistantID, index)] {
+			callID, name, _ := recoveryCall(raw)
+			if completed[callID] {
 				continue
 			}
-			callID, name, _ := recoveryCall(raw)
 			results = append(results, syntheticResult(assistantID, index, callID, name, "truncated"))
 		}
 		if len(results) > 0 {
@@ -151,24 +154,15 @@ func planRecovery(state sessionState, current currentConfiguration) recoveryPlan
 		}
 		return recoveryPlan{"type": "finish", "outcome": "completed", "completion": "truncated", "finalEntryId": step.SettledEntryID}
 	}
-	if !hasAssistant {
+	if len(calls) == 0 {
 		return recoveryPlan{"type": "finish", "outcome": "completed", "completion": "normal", "finalEntryId": step.SettledEntryID}
 	}
 
-	processed := map[int]bool{}
-	for index := range calls {
-		processed[index] = state.resultPairs[fmt.Sprintf("%s:%d", assistantID, index)]
-	}
-	for _, tool := range operation.ToolCalls {
-		if tool.AssistantEntryID == assistantID {
-			processed[tool.ToolIndex] = true
-		}
-	}
 	for index, raw := range calls {
-		if processed[index] {
+		callID, name, rawArguments := recoveryCall(raw)
+		if len(pending) > 0 || completed[callID] {
 			continue
 		}
-		callID, name, rawArguments := recoveryCall(raw)
 		if step.ConfigurationDigest != current.ConfigurationDigest {
 			return recoveryPlan{"type": "blocked", "reason": "configuration_changed"}
 		}

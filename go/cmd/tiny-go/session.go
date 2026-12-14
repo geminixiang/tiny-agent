@@ -52,8 +52,27 @@ func createSessionStore(now time.Time) (*SessionStore, error) {
 	return createSessionStoreWithID(now, uuid7(now))
 }
 
-func createSessionStoreWithID(now time.Time, id string) (*SessionStore, error) {
+func encodeSessionHeader(now time.Time, id string) ([]byte, error) {
 	identity, err := environmentIdentity()
+	if err != nil {
+		return nil, err
+	}
+	header := map[string]any{
+		"kind":                "header",
+		"version":             2,
+		"id":                  id,
+		"createdAt":           now.UnixMilli(),
+		"cwd":                 cwd,
+		"provider":            "openrouter",
+		"model":               model(),
+		"environmentIdentity": identity,
+	}
+	encoded, err := json.Marshal(header)
+	return append(encoded, '\n'), err
+}
+
+func createSessionStoreWithID(now time.Time, id string) (*SessionStore, error) {
+	encoded, err := encodeSessionHeader(now, id)
 	if err != nil {
 		return nil, err
 	}
@@ -71,21 +90,7 @@ func createSessionStoreWithID(now time.Time, id string) (*SessionStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	header := map[string]any{
-		"kind":                "header",
-		"version":             2,
-		"id":                  id,
-		"createdAt":           now.UnixMilli(),
-		"cwd":                 cwd,
-		"provider":            "openrouter",
-		"model":               model(),
-		"environmentIdentity": identity,
-	}
-	encoded, err := json.Marshal(header)
-	if err == nil {
-		encoded = append(encoded, '\n')
-		_, err = file.Write(encoded)
-	}
+	_, err = file.Write(encoded)
 	if err != nil {
 		_ = file.Close()
 		_ = os.Remove(path)
@@ -248,8 +253,10 @@ func (s *SessionStore) Commit(facts []map[string]any) error {
 	if err != nil {
 		return err
 	}
-	if _, err := s.file.Write(encoded); err != nil {
-		return err
+	if s.file != nil {
+		if _, err := s.file.Write(encoded); err != nil {
+			return err
+		}
 	}
 	s.data, s.state = candidate, state
 	notifyCommitted(s.onCommitted, transaction)
@@ -271,6 +278,9 @@ func (s *SessionStore) Close() error {
 		return nil
 	}
 	s.closed = true
+	if s.file == nil {
+		return nil
+	}
 	err := s.file.Close()
 	sessionWriters.Lock()
 	delete(sessionWriters.paths, s.Path)

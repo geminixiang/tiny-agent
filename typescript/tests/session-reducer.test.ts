@@ -119,7 +119,12 @@ for (const fixture of manifest.fixtures) {
         const bytes = await readFile(resolve(fixtures, fixture.file));
         const expected = JSON.parse(await readFile(resolve(fixtures, fixture.expected), "utf8"));
         if (expected.ok) {
-            assert.deepEqual(reduceSession(bytes), expected.state);
+            const { activeContextThroughEntryId, ...state } = reduceSession(bytes);
+            assert.deepEqual(state, expected.state);
+            const messages = committedValues(bytes)
+                .flat()
+                .filter((item) => item.entry?.type === "message");
+            assert.equal(activeContextThroughEntryId, messages.at(-1)?.id);
             return;
         }
         assert.throws(

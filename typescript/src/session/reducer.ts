@@ -58,6 +58,7 @@ export type SessionState = {
     };
     transcript: SessionMessage[];
     activeContext: SessionMessage[];
+    activeContextThroughEntryId?: string;
     usage: SessionUsage;
     operation:
         | { kind: "idle" }
@@ -141,7 +142,6 @@ type InternalState = SessionState & {
     steps: Map<string, AttemptInfo[]>;
     tools: Map<string, ToolCallState & { operationId: string }>;
     toolPairs: Set<string>;
-    activeContextThroughEntryId?: string;
     compactedThrough?: string;
 };
 
@@ -1017,6 +1017,7 @@ export function reduceSession(bytes: Uint8Array): SessionState {
         header: state.header,
         transcript: state.transcript,
         activeContext: state.activeContext,
+        activeContextThroughEntryId: state.activeContextThroughEntryId,
         usage: state.usage,
         operation: state.operation,
         repairedLength: state.repairedLength,

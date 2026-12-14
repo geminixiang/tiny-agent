@@ -74,16 +74,12 @@ function startedSynthetic(tool: ToolCallState, reason: "interrupted"): Synthetic
 
 function assistantCalls(state: SessionState) {
     if (state.operation.kind !== "run" || !state.operation.step?.settledEntryId) return undefined;
-    // The current run step is always settled by the transcript's most recent assistant-role
-    // message: a new assistant turn can only be committed once every earlier assistant message's
-    // tool calls are fully resolved. Filtering this scan down to "the last assistant message that
-    // ever had tool calls" is wrong once the current turn's own response is a plain stop (no tool
-    // calls) — it then falls back to an older, already-resolved turn and reports its calls as
-    // still pending, which plans a stepAttempt against a now-stale contextThroughEntryId.
     const assistantIndex = state.transcript.findLastIndex((item) => item.role === "assistant");
     const message = state.transcript[assistantIndex];
     if (!message || message.role !== "assistant" || !message.tool_calls?.length) return undefined;
-    const completedResults = state.transcript.slice(assistantIndex + 1).filter((item) => item.role === "tool").length;
+    const completedResults = new Set(
+        state.transcript.slice(assistantIndex + 1).flatMap((item) => (item.role === "tool" ? [item.tool_call_id] : [])),
+    );
     return {
         assistantEntryId: state.operation.step.settledEntryId,
         calls: message.tool_calls ?? [],
@@ -122,7 +118,7 @@ export function planRecovery(state: SessionState, current: CurrentConfiguration)
                 operation.toolCalls.map((tool) => [`${tool.assistantEntryId}:${tool.toolIndex}`, tool]),
             );
             const results = assistant.calls.flatMap((call, toolIndex) => {
-                if (toolIndex < assistant.completedResults) return [];
+                if (assistant.completedResults.has(call.id)) return [];
                 const tool = started.get(`${assistant.assistantEntryId}:${toolIndex}`);
                 if (tool?.status === "pending") return [startedSynthetic(tool, "interrupted")];
                 if (tool) return [];
@@ -175,7 +171,7 @@ export function planRecovery(state: SessionState, current: CurrentConfiguration)
         return { type: "finish", outcome: "completed", finalEntryId: operation.resultEntryId };
 
     if (step.stopReason === "length" && assistant) {
-        if (assistant.completedResults === assistant.calls.length)
+        if (assistant.completedResults.size === assistant.calls.length)
             return {
                 type: "finish",
                 outcome: "completed",
@@ -184,30 +180,27 @@ export function planRecovery(state: SessionState, current: CurrentConfiguration)
             };
         return {
             type: "appendSynthetic",
-            results: assistant.calls
-                .slice(assistant.completedResults)
-                .map((call, offset) =>
-                    preExecutionSynthetic(
-                        assistant.assistantEntryId,
-                        assistant.completedResults + offset,
-                        call.id,
-                        call.function.name,
-                        "truncated",
-                    ),
-                ),
+            results: assistant.calls.flatMap((call, index) =>
+                assistant.completedResults.has(call.id)
+                    ? []
+                    : [
+                          preExecutionSynthetic(
+                              assistant.assistantEntryId,
+                              index,
+                              call.id,
+                              call.function.name,
+                              "truncated",
+                          ),
+                      ],
+            ),
         };
     }
 
     if (!assistant)
         return { type: "finish", outcome: "completed", completion: "normal", finalEntryId: step.settledEntryId };
 
-    const processed = new Set(operation.toolCalls.map((tool) => `${tool.assistantEntryId}:${tool.toolIndex}`));
-    for (let toolIndex = 0; toolIndex < assistant.completedResults; toolIndex++)
-        processed.add(`${assistant.assistantEntryId}:${toolIndex}`);
-    const untouched = assistant.calls.findIndex(
-        (_, toolIndex) => !processed.has(`${assistant.assistantEntryId}:${toolIndex}`),
-    );
-    if (untouched >= 0) {
+    const untouched = assistant.calls.findIndex((call) => !assistant.completedResults.has(call.id));
+    if (!pending.length && untouched >= 0) {
         const call = assistant.calls[untouched];
         const declaration = toolDeclaration(current, call.function.name);
         if (!declaration)
@@ -257,8 +250,7 @@ export function planRecovery(state: SessionState, current: CurrentConfiguration)
             type: "startStep",
             stepKind: "assistant",
             attempt: 1,
-            contextThroughEntryId: expect(operation.toolCalls.at(-1), "planRecovery: no tool calls recorded")
-                .resultEntryId,
+            contextThroughEntryId: expect(state.activeContextThroughEntryId, "Missing context after tool results"),
         };
     const tool = pending.sort((left, right) => left.toolIndex - right.toolIndex)[0];
     if (tool.environmentIdentity !== current.environmentIdentity)

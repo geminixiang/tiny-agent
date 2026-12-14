@@ -199,6 +199,36 @@ fn handles_finish_reasons_and_empty_assistant() {
 }
 
 #[test]
+fn durable_truncated_calls_finish_without_another_request() {
+    unsafe { std::env::set_var("OPENROUTER_API_KEY", "test") };
+    let cwd = temp_dir();
+    let session = Session::create_new(std::path::Path::new(&cwd), &model_name()).unwrap();
+    let server = start_serving(vec![
+        tool_args("1", "write", r#"{"path":"no.txt","content":"bad"}"#).replace(
+            "\"finish_reason\":\"tool_calls\"",
+            "\"finish_reason\":\"length\"",
+        ),
+    ]);
+    let mut agent = test_agent(&cwd, &server.url, Some(session));
+    assert_eq!(
+        agent.run_agent_loop("inspect").unwrap(),
+        "Model output was truncated."
+    );
+    assert!(!std::path::Path::new(&cwd).join("no.txt").exists());
+    let session = agent.session.as_ref().unwrap();
+    assert!(matches!(
+        session.load().unwrap().operation,
+        tiny_agent_rust::session_reducer::OperationState::Idle
+    ));
+    let bytes = std::fs::read(&session.path).unwrap();
+    agent.resume_session().unwrap();
+    assert_eq!(
+        bytes,
+        std::fs::read(&agent.session.as_ref().unwrap().path).unwrap()
+    );
+}
+
+#[test]
 fn durable_model_runs_persist_normal_error_and_truncated_outcomes() {
     unsafe { std::env::set_var("OPENROUTER_API_KEY", "test") };
 

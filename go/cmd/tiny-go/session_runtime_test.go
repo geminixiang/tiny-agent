@@ -105,7 +105,7 @@ func TestDurableRunTruncationPersistsSyntheticWithoutEffect(t *testing.T) {
 		t.Fatalf("error: %v", err)
 	}
 	state := session.State()
-	if calls != 0 || state.Operation.Kind != "run" || state.Transcript[len(state.Transcript)-1]["content"] != syntheticContent["truncated"] {
+	if calls != 0 || state.Operation.Kind != "idle" || state.Transcript[len(state.Transcript)-1]["content"] != syntheticContent["truncated"] {
 		t.Fatalf("calls=%d state=%+v", calls, state)
 	}
 	restored := newAgent(nil, session, "")
@@ -144,7 +144,8 @@ func TestSyntheticOnlyCrashPrefixResumesIdempotently(t *testing.T) {
 			if _, err := agent.settleAssistant(&run, response, false); err != nil {
 				t.Fatal(err)
 			}
-			if err := agent.appendSynthetic(&run, 0, call, test.reason); err != nil {
+			result := syntheticResult(run.AssistantEntryID, 0, call.ID, test.tool, test.reason)
+			if err := session.Commit([]map[string]any{syntheticToolResultFact(session.NewID(time.Now()), run.StepID, result)}); err != nil {
 				t.Fatal(err)
 			}
 			restored := newAgent(nil, session, "")

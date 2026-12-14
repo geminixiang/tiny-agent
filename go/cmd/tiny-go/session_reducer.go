@@ -114,7 +114,6 @@ type sessionState struct {
 	RepairedLength              int              `json:"repairedLength"`
 	nextSeq                     int
 	latestAssistantUsage        *Usage
-	resultPairs                 map[string]bool
 	messageFacts                []sessionMessageFact
 	activeContextThroughEntryID string
 }
@@ -1276,7 +1275,6 @@ func reduceSession(data []byte) (sessionState, error) {
 			return sessionState{}, e
 		}
 	}
-	s.resultPairs = map[string]bool{}
 	for _, id := range s.EntryOrder {
 		entry := s.Entries[id].Entry
 		if entry["type"] == "compaction" {
@@ -1290,10 +1288,6 @@ func reduceSession(data []byte) (sessionState, error) {
 			if attempt := s.Attempts[stringValue(entry["attemptId"])]; attempt != nil {
 				s.latestAssistantUsage = attempt.Usage
 			}
-		}
-		if assistantID, ok := entry["assistantEntryId"].(string); ok {
-			index, _ := sessionInt(entry["toolIndex"], 0)
-			s.resultPairs[fmt.Sprintf("%s:%d", assistantID, index)] = true
 		}
 	}
 	return s.sessionState, nil

@@ -14,7 +14,10 @@ class SessionTest(unittest.TestCase):
             with self.subTest(fixture=fixture["name"]):
                 expected = json.loads((FIXTURES / fixture["expected"]).read_text(encoding="utf-8"))
                 try:
-                    actual = {"ok": True, "state": reduce_session((FIXTURES / fixture["file"]).read_bytes())}
+                    state = reduce_session((FIXTURES / fixture["file"]).read_bytes())
+                    cursor = state.pop("activeContextThroughEntryId")
+                    self.assertEqual(cursor is not None, bool(state["transcript"]))
+                    actual = {"ok": True, "state": state}
                 except SessionCorruption as error:
                     details = {"code": error.code, "line": error.line}
                     if error.seq is not None:

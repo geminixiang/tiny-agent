@@ -444,11 +444,6 @@ impl AbortHandle {
     }
 }
 
-struct DurableExecution {
-    content: String,
-    aborted: bool,
-}
-
 pub struct Agent {
     pub messages: Vec<Message>,
     pub usage: UsageState,
@@ -686,312 +681,112 @@ impl Agent {
         *coordination = AbortCoordination::DurableReady;
         ready.notify_all();
         drop(coordination);
-        self.messages.push(Message {
-            role: "user".into(),
-            content: Some(input.into()),
-            tool_call_id: String::new(),
-            tool_calls: Vec::new(),
-        });
-        self.run_durable_operation(&operation_id, &user_entry_id, None, 1)
+        self.drive_session()
     }
 
-    fn run_durable_operation(
+    fn assistant_step(
         &mut self,
         operation_id: &str,
         context_entry_id: &str,
         existing_step_id: Option<&str>,
         attempt: u64,
     ) -> Result<String, String> {
-        let mut context_entry_id = context_entry_id.to_string();
-        let mut existing_step_id = existing_step_id.map(str::to_string);
-        let mut attempt = attempt;
-        loop {
-            let step_id = existing_step_id.take().unwrap_or_else(uuid7);
-            let attempt_id = uuid7();
-            let configuration = self.runtime_configuration();
-            self.session.as_ref().unwrap().append(vec![step_attempt(
-                &uuid7(),
-                operation_id,
-                &step_id,
-                &attempt_id,
-                "assistant",
-                attempt,
-                &context_entry_id,
-                &configuration,
-            )])?;
+        let step_id = existing_step_id.map(str::to_string).unwrap_or_else(uuid7);
+        let attempt_id = uuid7();
+        let configuration = self.runtime_configuration();
+        self.session.as_ref().unwrap().append(vec![step_attempt(
+            &uuid7(),
+            operation_id,
+            &step_id,
+            &attempt_id,
+            "assistant",
+            attempt,
+            context_entry_id,
+            &configuration,
+        )])?;
 
-            let messages = self.messages.clone();
-            let data = match self.call_model(&messages, true) {
-                Ok(data) => data,
-                Err(error) => {
-                    if self.cancel.load(Ordering::SeqCst) {
-                        let mut facts = Vec::new();
-                        if !self.abort_was_requested()? {
-                            facts.push(abort_requested(
-                                &uuid7(),
-                                operation_id,
-                                "run",
-                                "model",
-                                None,
-                            ));
-                        }
-                        facts.extend([
-                            step_failed(
-                                &uuid7(),
-                                operation_id,
-                                &step_id,
-                                &attempt_id,
-                                "aborted",
-                                &error,
-                            ),
-                            operation_finished(
-                                &uuid7(),
-                                operation_id,
-                                "run",
-                                "aborted",
-                                None,
-                                None,
-                            ),
-                        ]);
-                        self.session.as_ref().unwrap().append(facts)?;
-                        return Ok("Operation aborted.".into());
+        let messages = self.messages.clone();
+        let data = match self.call_model(&messages, true) {
+            Ok(data) => data,
+            Err(error) => {
+                if self.cancel.load(Ordering::SeqCst) {
+                    let mut facts = Vec::new();
+                    if !self.abort_was_requested()? {
+                        facts.push(abort_requested(
+                            &uuid7(),
+                            operation_id,
+                            "run",
+                            "model",
+                            None,
+                        ));
                     }
-                    self.session.as_ref().unwrap().append(vec![
+                    facts.extend([
                         step_failed(
                             &uuid7(),
                             operation_id,
                             &step_id,
                             &attempt_id,
-                            "model_error",
+                            "aborted",
                             &error,
                         ),
-                        operation_finished(
-                            &uuid7(),
-                            operation_id,
-                            "run",
-                            "failed",
-                            None,
-                            Some(("model_error", &error)),
-                        ),
-                    ])?;
-                    return Err(error);
+                        operation_finished(&uuid7(), operation_id, "run", "aborted", None, None),
+                    ]);
+                    self.session.as_ref().unwrap().append(facts)?;
+                    return Ok("Operation aborted.".into());
                 }
-            };
-
-            let answer = data.message.clone();
-            let answer_id = uuid7();
-            let stop_reason = stop_reason_name(data.stop_reason);
-            self.session.as_ref().unwrap().append(vec![
-                assistant_message(&answer_id, &step_id, &attempt_id, stop_reason, &answer),
-                usage_fact(&uuid7(), operation_id, Some(&attempt_id), None, data.usage),
-            ])?;
-            self.messages.push(answer.clone());
-
-            if answer.tool_calls.is_empty() {
-                let content = answer.content.unwrap_or_default();
-                if data.stop_reason == StopReason::Stop && !content.trim().is_empty() {
-                    self.session
-                        .as_ref()
-                        .unwrap()
-                        .append(vec![operation_finished(
-                            &uuid7(),
-                            operation_id,
-                            "run",
-                            "completed",
-                            Some(&answer_id),
-                            None,
-                        )])?;
-                    return Ok(content);
-                }
-                let message = if content.trim().is_empty() {
-                    format!("Model returned an empty response (finish_reason: {stop_reason}).")
-                } else {
-                    "Model response was truncated by the token limit.".into()
-                };
-                self.session
-                    .as_ref()
-                    .unwrap()
-                    .append(vec![operation_finished(
+                self.session.as_ref().unwrap().append(vec![
+                    step_failed(
+                        &uuid7(),
+                        operation_id,
+                        &step_id,
+                        &attempt_id,
+                        "model_error",
+                        &error,
+                    ),
+                    operation_finished(
                         &uuid7(),
                         operation_id,
                         "run",
                         "failed",
                         None,
-                        Some(("model_length", &message)),
-                    )])?;
-                return Err(message);
+                        Some(("model_error", &error)),
+                    ),
+                ])?;
+                return Err(error);
             }
+        };
 
-            let (aborted, result_entry_id) = self.run_durable_tools(
-                operation_id,
-                &step_id,
-                &answer_id,
-                &answer.tool_calls,
-                data.stop_reason,
-                &configuration,
-            )?;
-            if aborted {
-                return Ok("Operation aborted.".into());
-            }
-            context_entry_id = result_entry_id;
-            attempt = 1;
+        let answer = data.message;
+        let answer_id = uuid7();
+        let stop_reason = stop_reason_name(data.stop_reason);
+        self.session.as_ref().unwrap().append(vec![
+            assistant_message(&answer_id, &step_id, &attempt_id, stop_reason, &answer),
+            usage_fact(&uuid7(), operation_id, Some(&attempt_id), None, data.usage),
+        ])?;
+        if !answer.tool_calls.is_empty() {
+            return Ok(String::new());
         }
-    }
-
-    fn run_durable_tools(
-        &mut self,
-        operation_id: &str,
-        step_id: &str,
-        assistant_entry_id: &str,
-        calls: &[ToolCall],
-        stop_reason: StopReason,
-        configuration: &RuntimeConfiguration,
-    ) -> Result<(bool, String), String> {
-        let abort_remaining = |first: usize| {
-            let mut aborted_facts = calls
-                .iter()
-                .enumerate()
-                .skip(first)
-                .map(|(pending_index, pending)| {
-                    synthetic_tool_result(
-                        &uuid7(),
-                        step_id,
-                        assistant_entry_id,
-                        pending_index as u64,
-                        &pending.id,
-                        &pending.function.name,
-                        crate::session_recovery::SYNTHETIC_ABORTED,
-                        "aborted",
-                    )
-                })
-                .collect::<Vec<_>>();
-            aborted_facts.push(operation_finished(
+        let content = answer.content.unwrap_or_default();
+        if data.stop_reason == StopReason::Stop && !content.trim().is_empty() {
+            return Ok(content);
+        }
+        let message = if content.trim().is_empty() {
+            format!("Model returned an empty response (finish_reason: {stop_reason}).")
+        } else {
+            "Model response was truncated by the token limit.".into()
+        };
+        self.session
+            .as_ref()
+            .unwrap()
+            .append(vec![operation_finished(
                 &uuid7(),
                 operation_id,
                 "run",
-                "aborted",
+                "failed",
                 None,
-                None,
-            ));
-            aborted_facts
-        };
-        let mut result_entry_id = String::new();
-        for (index, call) in calls.iter().enumerate() {
-            if stop_reason == StopReason::Length {
-                result_entry_id = self.append_pre_execution_result(
-                    step_id,
-                    assistant_entry_id,
-                    index,
-                    call,
-                    "truncated",
-                )?;
-                continue;
-            }
-            let Some(declaration) = tool_declaration(configuration, &call.function.name) else {
-                result_entry_id = self.append_pre_execution_result(
-                    step_id,
-                    assistant_entry_id,
-                    index,
-                    call,
-                    "unknownTool",
-                )?;
-                continue;
-            };
-            let Ok(serde_json::Value::Object(arguments)) =
-                serde_json::from_str::<serde_json::Value>(&call.function.arguments)
-            else {
-                result_entry_id = self.append_pre_execution_result(
-                    step_id,
-                    assistant_entry_id,
-                    index,
-                    call,
-                    "invalidArguments",
-                )?;
-                continue;
-            };
-            let parsed = if self
-                .mcp_tools
-                .iter()
-                .any(|tool| tool.name == call.function.name)
-            {
-                Ok(ToolArgs::default())
-            } else {
-                ToolArgs::from_json(&call.function.arguments)
-            };
-            let Ok(args) = parsed else {
-                result_entry_id = self.append_pre_execution_result(
-                    step_id,
-                    assistant_entry_id,
-                    index,
-                    call,
-                    "invalidArguments",
-                )?;
-                continue;
-            };
-            let started_id = uuid7();
-            let result_id = uuid7();
-            let environment = crate::session::environment_identity(FsPath::new(&self.cwd))?;
-            let started = self
-                .session
-                .as_ref()
-                .unwrap()
-                .append_unless_abort_requested(
-                    vec![tool_started(
-                        &started_id,
-                        operation_id,
-                        step_id,
-                        assistant_entry_id,
-                        index as u64,
-                        &call.id,
-                        &call.function.name,
-                        arguments.clone(),
-                        declaration,
-                        &environment,
-                        &result_id,
-                    )],
-                    abort_remaining(index),
-                )?;
-            if !started {
-                return Ok((true, result_id));
-            }
-            if self.abort_was_requested()? {
-                let mut facts = vec![tool_result(
-                    &result_id,
-                    step_id,
-                    &started_id,
-                    &call.id,
-                    &call.function.name,
-                    crate::session_recovery::SYNTHETIC_INTERRUPTED,
-                    "synthetic",
-                )];
-                facts.extend(abort_remaining(index + 1));
-                self.session.as_ref().unwrap().append(facts)?;
-                return Ok((true, result_id));
-            }
-            let execution = self.execute_durable_tool(
-                operation_id,
-                step_id,
-                &started_id,
-                &result_id,
-                &call.id,
-                &call.function.name,
-                arguments,
-                args,
-            )?;
-            if execution.aborted {
-                let facts = abort_remaining(index + 1);
-                self.session.as_ref().unwrap().append(facts)?;
-                return Ok((true, result_id));
-            }
-            result_entry_id = result_id;
-            self.messages.push(Message {
-                role: "tool".into(),
-                content: Some(execution.content),
-                tool_call_id: call.id.clone(),
-                tool_calls: Vec::new(),
-            });
-        }
-        Ok((false, result_entry_id))
+                Some(("model_length", &message)),
+            )])?;
+        Err(message)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1005,7 +800,7 @@ impl Agent {
         name: &str,
         arguments: serde_json::Map<String, serde_json::Value>,
         args: ToolArgs,
-    ) -> Result<DurableExecution, String> {
+    ) -> Result<(), String> {
         let physical_attempt_id = uuid7();
         let state = self.session.as_ref().unwrap().load()?;
         let parent_attempt_id = operation_attempt_id(&state.operation)
@@ -1064,68 +859,17 @@ impl Agent {
             &content,
             result_type,
         )])?;
-        Ok(DurableExecution { content, aborted })
-    }
-
-    fn append_pre_execution_result(
-        &mut self,
-        step_id: &str,
-        assistant_entry_id: &str,
-        index: usize,
-        call: &ToolCall,
-        reason: &str,
-    ) -> Result<String, String> {
-        let content =
-            session_reducer::synthetic_content(reason).ok_or("Unknown synthetic result")?;
-        let entry_id = uuid7();
-        self.session
-            .as_ref()
-            .unwrap()
-            .append(vec![synthetic_tool_result(
-                &entry_id,
-                step_id,
-                assistant_entry_id,
-                index as u64,
-                &call.id,
-                &call.function.name,
-                content,
-                reason,
-            )])?;
-        self.messages.push(Message {
-            role: "tool".into(),
-            content: Some(content.into()),
-            tool_call_id: call.id.clone(),
-            tool_calls: Vec::new(),
-        });
-        Ok(entry_id)
+        Ok(())
     }
 
     pub fn resume_session(&mut self) -> Result<(), String> {
         if self.session.is_none() {
             return Ok(());
         }
-        let system_prompt = self.messages[0].content.clone().unwrap_or_default();
-        if matches!(
-            self.session.as_ref().unwrap().load()?.operation,
-            OperationState::Idle
-        ) {
-            let state = self.session.as_ref().unwrap().load()?;
-            let projection = project_idle(&state, &system_prompt)?;
-            self.messages = projection.messages;
-            self.usage = projection.usage;
-            self.restore_latest_cache_hit_rate()?;
-            return Ok(());
-        }
         self.recovering = true;
-        let recovery = self.recover_session();
+        let result = self.drive_session();
         self.recovering = false;
-        recovery?;
-        let state = self.session.as_ref().unwrap().load()?;
-        let projection = project_idle(&state, &system_prompt)?;
-        self.messages = projection.messages;
-        self.usage = projection.usage;
-        self.restore_latest_cache_hit_rate()?;
-        Ok(())
+        result.map(|_| ())
     }
 
     fn restore_latest_cache_hit_rate(&mut self) -> Result<(), String> {
@@ -1147,18 +891,21 @@ impl Agent {
         Ok(())
     }
 
-    fn recover_session(&mut self) -> Result<(), String> {
-        let state = self.session.as_ref().unwrap().load()?;
-        if let Some((operation_id, operation_kind)) = operation_identity(&state.operation) {
-            self.lifecycle.observe(serde_json::json!({
-                "type":"recovery.attached", "timestamp":timestamp(),
-                "operationId":operation_id, "operationKind":operation_kind,
-            }));
-        }
+    fn drive_session(&mut self) -> Result<String, String> {
+        let mut result = String::new();
+        let mut attached = false;
         loop {
             let state = self.session.as_ref().unwrap().load()?;
-            if matches!(state.operation, OperationState::Idle) {
-                return Ok(());
+            let Some((operation_id, operation_kind)) = operation_identity(&state.operation) else {
+                self.reproject_idle_session()?;
+                return Ok(result);
+            };
+            if self.recovering && !attached {
+                attached = true;
+                self.lifecycle.observe(serde_json::json!({
+                    "type":"recovery.attached", "timestamp":timestamp(),
+                    "operationId":operation_id, "operationKind":operation_kind,
+                }));
             }
             let configuration = self.runtime_configuration();
             let environment = crate::session::environment_identity(FsPath::new(&self.cwd))?;
@@ -1184,13 +931,6 @@ impl Agent {
             };
             let action = plan_recovery(&state, &current);
             let action_type = action["type"].as_str().unwrap_or_default();
-            let (operation_id, operation_kind) = match &state.operation {
-                OperationState::Run { operation_id, .. } => (operation_id.as_str(), "run"),
-                OperationState::Compaction { operation_id, .. } => {
-                    (operation_id.as_str(), "compaction")
-                }
-                OperationState::Idle => return Ok(()),
-            };
             match action_type {
                 "blocked" => {
                     return Err(format!(
@@ -1270,65 +1010,73 @@ impl Agent {
                         .as_object()
                         .cloned()
                         .ok_or_else(|| "Session recovery tool arguments missing".to_string())?;
-                    let args: ToolArgs =
-                        serde_json::from_value(serde_json::Value::Object(arguments.clone()))
-                            .map_err(|error| error.to_string())?;
-                    let tool = match &state.operation {
-                        OperationState::Run {
-                            step: Some(step),
-                            tool_calls,
-                            ..
-                        } => {
-                            let existing = action["toolStartedId"].as_str().and_then(|id| {
-                                tool_calls.iter().find(|tool| tool.tool_started_id == id)
-                            });
-                            (
-                                step.step_id.clone(),
-                                existing
-                                    .map(|tool| tool.tool_call_id.clone())
-                                    .unwrap_or_else(|| {
-                                        state
-                                            .transcript
-                                            .iter()
-                                            .rev()
-                                            .find_map(|message| {
-                                                message["tool_calls"]
-                                            .as_array()?
-                                            .get(action["toolIndex"].as_u64()? as usize)?["id"]
-                                            .as_str()
-                                            .map(str::to_string)
-                                            })
-                                            .unwrap_or_default()
-                                    }),
-                                existing.map(|tool| tool.tool_started_id.clone()),
-                                existing.map(|tool| tool.result_entry_id.clone()),
-                            )
-                        }
-                        _ => return Err("Session recovery run step missing".into()),
+                    let OperationState::Run {
+                        step: Some(step),
+                        tool_calls,
+                        ..
+                    } = &state.operation
+                    else {
+                        return Err("Missing tool step".into());
                     };
-                    let started_id = tool.2.unwrap_or_else(uuid7);
-                    let result_id = tool.3.unwrap_or_else(uuid7);
+                    let index = action["toolIndex"].as_u64().ok_or("Missing tool index")?;
+                    let call_id = state
+                        .transcript
+                        .iter()
+                        .rev()
+                        .find(|message| message["role"] == "assistant")
+                        .and_then(|message| message["tool_calls"][index as usize]["id"].as_str())
+                        .ok_or("Missing tool call")?;
+                    let args = if self.mcp_tools.iter().any(|tool| tool.name == name) {
+                        ToolArgs::default()
+                    } else {
+                        match serde_json::from_value(action["arguments"].clone()) {
+                            Ok(args) => args,
+                            Err(_) if action["mode"] == "start" => {
+                                self.session.as_ref().unwrap().append(vec![
+                                    synthetic_tool_result(
+                                        &uuid7(),
+                                        &step.step_id,
+                                        action["assistantEntryId"].as_str().unwrap_or_default(),
+                                        index,
+                                        call_id,
+                                        name,
+                                        session_reducer::synthetic_content("invalidArguments")
+                                            .unwrap(),
+                                        "invalidArguments",
+                                    ),
+                                ])?;
+                                continue;
+                            }
+                            Err(error) => return Err(error.to_string()),
+                        }
+                    };
+                    let (started_id, result_id) = if action["mode"] == "replay" {
+                        let tool = tool_calls
+                            .iter()
+                            .find(|tool| action["toolStartedId"] == tool.tool_started_id)
+                            .ok_or("Missing pending tool")?;
+                        (tool.tool_started_id.clone(), tool.result_entry_id.clone())
+                    } else {
+                        (uuid7(), uuid7())
+                    };
                     if action["mode"] == "start" {
                         let started = self
                             .session
                             .as_ref()
                             .unwrap()
-                            .append_unless_abort_requested(
-                                vec![tool_started(
-                                    &started_id,
-                                    operation_id,
-                                    &tool.0,
-                                    action["assistantEntryId"].as_str().unwrap_or_default(),
-                                    action["toolIndex"].as_u64().unwrap_or_default(),
-                                    &tool.1,
-                                    name,
-                                    arguments.clone(),
-                                    declaration,
-                                    &environment,
-                                    &result_id,
-                                )],
-                                Vec::new(),
-                            )?;
+                            .append_unless_abort_requested(vec![tool_started(
+                                &started_id,
+                                operation_id,
+                                &step.step_id,
+                                action["assistantEntryId"].as_str().unwrap_or_default(),
+                                index,
+                                call_id,
+                                name,
+                                arguments.clone(),
+                                declaration,
+                                &environment,
+                                &result_id,
+                            )])?;
                         if !started {
                             continue;
                         }
@@ -1338,10 +1086,10 @@ impl Agent {
                     }
                     self.execute_durable_tool(
                         operation_id,
-                        &tool.0,
+                        &step.step_id,
                         &started_id,
                         &result_id,
-                        &tool.1,
+                        call_id,
                         name,
                         arguments,
                         args,
@@ -1349,7 +1097,7 @@ impl Agent {
                 }
                 "startStep" => {
                     if operation_kind == "compaction" {
-                        self.run_compaction_attempt(
+                        result = self.run_compaction_attempt(
                             operation_id,
                             action["contextThroughEntryId"].as_str().unwrap_or_default(),
                             action["stepId"].as_str(),
@@ -1357,19 +1105,14 @@ impl Agent {
                         )?;
                         continue;
                     }
-                    self.messages = vec![Message {
-                        role: "system".into(),
-                        content: self.messages[0].content.clone(),
-                        tool_call_id: String::new(),
-                        tool_calls: Vec::new(),
-                    }];
+                    self.messages.truncate(1);
                     for message in &state.active_context {
                         self.messages.push(
                             serde_json::from_value(message.clone())
                                 .map_err(|error| error.to_string())?,
                         );
                     }
-                    self.run_durable_operation(
+                    result = self.assistant_step(
                         operation_id,
                         action["contextThroughEntryId"].as_str().unwrap_or_default(),
                         action["stepId"].as_str(),
@@ -1378,6 +1121,14 @@ impl Agent {
                 }
                 "finish" => {
                     let outcome = action["outcome"].as_str().unwrap_or("failed");
+                    if outcome == "aborted" {
+                        result = if operation_kind == "compaction" {
+                            COMPACTION_ABORTED
+                        } else {
+                            "Operation aborted."
+                        }
+                        .into();
+                    }
                     let error = action.get("error").map(|error| {
                         (
                             error["code"].as_str().unwrap_or("recovery_error"),
@@ -1386,7 +1137,7 @@ impl Agent {
                                 .unwrap_or("Session recovery failed"),
                         )
                     });
-                    let finished = operation_finished(
+                    let mut finished = operation_finished(
                         &uuid7(),
                         operation_id,
                         operation_kind,
@@ -1394,6 +1145,19 @@ impl Agent {
                         action["finalEntryId"].as_str(),
                         error,
                     );
+                    if action["completion"] == "truncated" {
+                        finished["record"]["completion"] = action["completion"].clone();
+                        result = state
+                            .transcript
+                            .iter()
+                            .rev()
+                            .find(|message| message["role"] == "assistant")
+                            .and_then(|message| message["content"].as_str())
+                            .map(str::trim)
+                            .filter(|content| !content.is_empty())
+                            .unwrap_or("Model output was truncated.")
+                            .to_string();
+                    }
                     if operation_kind == "compaction" && outcome == "completed" {
                         self.session
                             .as_ref()
@@ -1660,7 +1424,7 @@ impl Agent {
         ready.notify_all();
         drop(coordination);
 
-        self.run_compaction_attempt(&operation_id, &input_through_entry_id, None, 1)
+        self.drive_session()
     }
 
     fn run_compaction_attempt(

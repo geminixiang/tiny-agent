@@ -2,6 +2,11 @@
     "version": 1,
     "fixtures": [
         {
+            "name": "truncated-second-result",
+            "input": "truncated-second-result.json",
+            "expected": "truncated-tool-call.expected.json"
+        },
+        {
             "name": "start-run-step",
             "input": "start-run-step.json",
             "expected": "start-run-step.expected.json"
