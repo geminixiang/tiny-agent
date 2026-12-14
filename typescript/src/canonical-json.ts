@@ -19,26 +19,8 @@ export function canonicalJson(value: unknown): string {
 }
 
 function canonicalString(value: string) {
-    for (let index = 0; index < value.length; index++) {
-        const code = value.charCodeAt(index);
-        if (code >= 0xd800 && code <= 0xdbff) {
-            // A high surrogate as the very last code unit has no next character at all:
-            // charCodeAt() past the end returns NaN, and every comparison against NaN is false,
-            // so a naive `next < 0xdc00 || next > 0xdfff` silently passes it as if paired.
-            if (index + 1 >= value.length) throw new Error("invalid Unicode scalar string");
-            const next = value.charCodeAt(++index);
-            if (next < 0xdc00 || next > 0xdfff) throw new Error("invalid Unicode scalar string");
-        } else if (code >= 0xdc00 && code <= 0xdfff) throw new Error("invalid Unicode scalar string");
-    }
-    return `"${[...value]
-        .map((character) => {
-            if (character === "\\") return "\\\\";
-            if (character === '"') return '\\"';
-            const escapes: Record<string, string> = { "\b": "\\b", "\t": "\\t", "\n": "\\n", "\f": "\\f", "\r": "\\r" };
-            const code = character.codePointAt(0)!;
-            return code < 0x20 ? (escapes[character] ?? `\\u${code.toString(16).padStart(4, "0")}`) : character;
-        })
-        .join("")}"`;
+    if (!value.isWellFormed()) throw new Error("invalid Unicode scalar string");
+    return JSON.stringify(value);
 }
 
 export function canonicalDigest(value: unknown) {

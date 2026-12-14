@@ -1,6 +1,5 @@
 import hashlib
-import json
-from .reducer import configuration_digest
+from .reducer import canonical_digest
 
 
 def runtime_configuration(prompt: str, tools: list[dict], model: str) -> tuple[dict, str]:
@@ -8,8 +7,8 @@ def runtime_configuration(prompt: str, tools: list[dict], model: str) -> tuple[d
     declarations = []
     for tool in tools:
         function = tool["function"]
-        definition = json.dumps({key: function[key] for key in ("name", "description", "parameters")}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        declarations.append({"name": function["name"], "definitionDigest": digest(definition)})
+        definition = {key: function[key] for key in ("name", "description", "parameters")}
+        declarations.append({"name": function["name"], "definitionDigest": canonical_digest(definition)})
     snapshot = {
         "model": model,
         "systemPromptDigest": digest(prompt),
@@ -18,7 +17,7 @@ def runtime_configuration(prompt: str, tools: list[dict], model: str) -> tuple[d
         "routingIdentity": f"openrouter:{model}",
         "outputOptionsDigest": digest("{}"),
     }
-    return snapshot, configuration_digest(snapshot)
+    return snapshot, canonical_digest(snapshot)
 
 
 def replay_declaration(tool: dict | None, read_tool: dict, name: str) -> tuple[str, str]:

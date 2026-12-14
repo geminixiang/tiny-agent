@@ -1092,15 +1092,18 @@ func (a *Agent) callModel(ctx context.Context, messages []Message, tools any) (M
 	}
 	a.addUsage(usage)
 	a.OnEvent(RunEvent{"type": "model.completed", "timestamp": time.Now().UTC().Format(time.RFC3339Nano), "durationMs": float64(time.Since(started).Microseconds()) / 1000, "usage": usage})
-	reason := data.Choices[0].FinishReason
-	if reason == "" {
-		if len(data.Choices[0].Message.ToolCalls) > 0 {
-			reason = "tool_calls"
-		} else {
-			reason = "stop"
+	choice := data.Choices[0]
+	reason := choice.FinishReason
+	switch reason {
+	case "":
+		reason = "stop"
+		if len(choice.Message.ToolCalls) > 0 {
+			reason = "toolUse"
 		}
+	case "tool_calls", "function_call":
+		reason = "toolUse"
 	}
-	return ModelResponse{Message: data.Choices[0].Message, Usage: usage, StopReason: reason}, nil
+	return ModelResponse{Message: choice.Message, Usage: usage, StopReason: reason}, nil
 }
 
 func (a *Agent) runAgentLoop(input string) (string, error) {
@@ -1117,57 +1120,25 @@ func (a *Agent) runAgentLoop(input string) (string, error) {
 		if err := a.startAttempt(&run, "assistant", 1); err != nil {
 			return "", err
 		}
-		ctx := a.beginOperation(run.OperationID, "run", "model", "")
-		response, err := a.callModel(ctx, a.Messages, a.toolDefinitions())
-		aborted := a.endOperation(ctx)
-		if aborted {
-			if recoveryErr := a.reconcileAbort(); recoveryErr != nil && !errors.Is(recoveryErr, context.Canceled) {
-				return "", recoveryErr
-			}
+		response, err := a.executeAssistantStep(&run)
+		if errors.Is(err, context.Canceled) {
 			return "Operation aborted.", nil
 		}
 		if err != nil {
-			return "", a.failAttempt(run, "model_error", err, true)
-		}
-		stop := response.StopReason
-		if stop == "tool_calls" || stop == "function_call" {
-			stop = "toolUse"
-		}
-		if stop != "stop" && stop != "toolUse" && stop != "length" {
-			return "", a.failAttempt(run, "model_error", fmt.Errorf("unsupported finish_reason: %s", response.StopReason), true)
-		}
-		response.StopReason = stop
-		answer := response.Message
-		if stop == "stop" && len(answer.ToolCalls) != 0 {
-			err := errors.New("Model returned tool calls with finish_reason: stop")
-			return "", a.failModelResponse(run, response, err)
-		}
-		finish := stop == "stop" && strings.TrimSpace(value(answer.Content)) != ""
-		if stop == "stop" && !finish {
-			err := errors.New("Model returned an empty response (finish_reason: stop)")
-			return "", a.settleFailedAssistant(&run, response, err)
-		}
-		if stop == "length" && len(answer.ToolCalls) == 0 {
-			err := errors.New("Model response reached the token limit without tool calls")
-			return "", a.settleFailedAssistant(&run, response, err)
-		}
-		if _, err := a.settleAssistant(&run, response, finish); err != nil {
 			return "", err
 		}
+		answer := response.Message
 		a.Messages = append(a.Messages, answer)
-		if finish {
+		if response.StopReason == "stop" {
 			return value(answer.Content), nil
 		}
-		if stop == "length" {
+		if response.StopReason == "length" {
 			for index, call := range answer.ToolCalls {
 				if err := a.appendSynthetic(&run, index, call, "truncated"); err != nil {
 					return "", err
 				}
 			}
 			return "", errors.New("Model response reached the token limit")
-		}
-		if stop == "stop" {
-			return "", errors.New("invalid empty stop response")
 		}
 		for index, call := range answer.ToolCalls {
 			args, err := decodeToolArguments(call.Function.Arguments)

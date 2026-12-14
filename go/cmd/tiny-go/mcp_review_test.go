@@ -8,10 +8,6 @@ import (
 	"testing"
 )
 
-type testRoundTripper func(*http.Request) (*http.Response, error)
-
-func (f testRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) { return f(request) }
-
 func TestMCPNegotiationGuardClearsLegacyPermission(t *testing.T) {
 	calls := []string{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

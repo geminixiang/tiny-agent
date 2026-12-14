@@ -429,9 +429,9 @@ pub fn load_mcp_tools(config: McpConfig) -> Result<LoadedMcp, String> {
             .cloned()
             .ok_or_else(|| format!("MCP tool inputSchema must be an object: {name}"))?;
         validate_schema(&schema, name)?;
-        let Some(_header_declarations) = scan_mcp_header_declarations(&schema) else {
+        if !valid_mcp_headers(&schema) {
             continue;
-        };
+        }
         let description = match remote.get("description") {
             None => format!("MCP tool {name} from {}.", config.alias),
             Some(Value::String(v)) => v.clone(),
@@ -591,64 +591,31 @@ async fn wait_for_cancel(cancel: Arc<AtomicBool>, closed: Arc<AtomicBool>) {
     }
 }
 
-fn valid_http_token(value: &str) -> bool {
-    !value.is_empty()
-        && value.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        })
-}
-
-fn scan_mcp_header_declarations(schema: &Value) -> Option<()> {
-    fn visit(schema: &Value, path: &mut Vec<String>, seen: &mut HashSet<String>) -> bool {
-        let Some(object) = schema.as_object() else {
-            return true;
-        };
-        if let Some(raw) = object.get("x-mcp-header") {
-            let Some(name) = raw.as_str() else {
+fn valid_mcp_headers(schema: &Value) -> bool {
+    fn visit(schema: &Value, property: bool, seen: &mut HashSet<HeaderName>) -> bool {
+        if let Some(raw) = schema.get("x-mcp-header") {
+            let Some(name) = raw
+                .as_str()
+                .and_then(|name| HeaderName::from_bytes(name.as_bytes()).ok())
+            else {
                 return false;
             };
-            let primitive = matches!(
-                object.get("type").and_then(Value::as_str),
-                Some("string" | "number" | "integer" | "boolean")
-            );
-            let folded = name.to_ascii_lowercase();
-            if path.is_empty() || !primitive || !valid_http_token(name) || !seen.insert(folded) {
+            if !property
+                || !matches!(
+                    schema["type"].as_str(),
+                    Some("string" | "number" | "integer" | "boolean")
+                )
+                || !seen.insert(name)
+            {
                 return false;
             }
         }
-        let Some(properties) = object.get("properties").and_then(Value::as_object) else {
-            return true;
-        };
-        for (name, child) in properties {
-            path.push(name.clone());
-            let valid = visit(child, path, seen);
-            path.pop();
-            if !valid {
-                return false;
-            }
-        }
-        true
+        schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_none_or(|props| props.values().all(|child| visit(child, true, seen)))
     }
-
-    let mut seen = HashSet::new();
-    visit(schema, &mut Vec::new(), &mut seen).then_some(())
+    visit(schema, false, &mut HashSet::new())
 }
 
 fn validate_schema(schema: &Value, name: &str) -> Result<(), String> {

@@ -2,6 +2,7 @@
 name = "tiny-agent-rust"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100.1"
 license = "MIT"
 description = "Minimal Rust AI coding agent POC"
 
@@ -10,6 +11,8 @@ name = "tiny-rs"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { version = "0.4.46", default-features = false, features = ["std"] }
+uuid = { version = "1.29.3", features = ["v7"] }
 base64 = "0.23"
 ureq = { version = "3.6", features = ["json"] }
 http = "1"

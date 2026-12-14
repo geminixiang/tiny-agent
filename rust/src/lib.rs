@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path as FsPath;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -123,42 +123,33 @@ pub struct ToolEdit {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)]
+#[serde(default)]
 pub struct ToolArgs {
-    #[serde(default)]
     pub command: String,
-    #[serde(default = "fn_type")]
     pub r#type: String,
-    #[serde(default = "default_timeout")]
     pub timeout: f64,
-    #[serde(default)]
     pub path: String,
-    #[serde(default)]
     pub content: String,
-    #[serde(default = "default_one")]
     pub offset: i64,
-    #[serde(default = "default_two_thousand")]
     pub limit: i64,
-    #[serde(default)]
     pub edits: Vec<ToolEdit>,
-    #[serde(default)]
     pub action: String,
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub tail: i64,
-    #[serde(default)]
     pub status: String,
 }
 
 impl ToolArgs {
     pub fn from_json(text: &str) -> Result<ToolArgs, String> {
         if text.is_empty() {
-            return Ok(ToolArgs::default_layout());
+            return Ok(Self::default());
         }
         serde_json::from_str(text).map_err(|e| e.to_string())
     }
-    fn default_layout() -> ToolArgs {
+}
+
+impl Default for ToolArgs {
+    fn default() -> Self {
         ToolArgs {
             command: String::new(),
             r#type: "function".to_string(),
@@ -187,16 +178,6 @@ where
 fn fn_type() -> String {
     "function".to_string()
 }
-fn default_timeout() -> f64 {
-    BASH_TIMEOUT as f64
-}
-fn default_one() -> i64 {
-    1
-}
-fn default_two_thousand() -> i64 {
-    2_000
-}
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct UsageJSON {
     pub input: u64,
@@ -567,40 +548,13 @@ fn api_key() -> String {
 }
 
 pub fn timestamp() -> String {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    timestamp_at(millis)
+    timestamp_at(lifecycle::now_millis())
 }
 
 pub(crate) fn timestamp_at(millis: u64) -> String {
-    let seconds = (millis / 1000) as i64;
-    let days = seconds.div_euclid(86_400);
-    let day_seconds = seconds.rem_euclid(86_400);
-    let (year, month, day) = civil_date(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
-        day_seconds / 3_600,
-        day_seconds / 60 % 60,
-        day_seconds % 60,
-        millis % 1000,
-    )
-}
-
-fn civil_date(days_since_epoch: i64) -> (i64, i64, i64) {
-    let days = days_since_epoch + 719_468;
-    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
-    let day_of_era = days - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let mut year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_piece = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_piece + 2) / 5 + 1;
-    let month = month_piece + if month_piece < 10 { 3 } else { -9 };
-    year += i64::from(month <= 2);
-    (year, month, day)
+    chrono::DateTime::from_timestamp_millis(millis as i64)
+        .unwrap_or_default()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 fn operation_identity(operation: &OperationState) -> Option<(&str, &str)> {
@@ -661,11 +615,7 @@ impl Agent {
         ))
     }
 
-    fn record_interruption(&self, _phase: &str, _tool_call_id: &str) -> Result<(), String> {
-        Ok(())
-    }
-
-    fn runtime_configuration(&self) -> RuntimeConfiguration {
+    fn tool_definitions(&self) -> Vec<serde_json::Value> {
         let mut definitions =
             serde_json::from_str::<Vec<serde_json::Value>>(tool_definitions_json())
                 .unwrap_or_default();
@@ -685,32 +635,26 @@ impl Agent {
                 }
             })
         }));
-        let tools = definitions
+        definitions
+    }
+
+    fn runtime_configuration(&self) -> RuntimeConfiguration {
+        let tools = self
+            .tool_definitions()
             .into_iter()
             .map(|definition| {
-                let name = definition
-                    .pointer("/function/name")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let implementation = if self.local_tools.iter().any(|selected| selected == &name) {
+                let name = definition["function"]["name"].as_str().unwrap().to_owned();
+                let implementation = if self.local_tools.contains(&name) {
                     "builtin"
                 } else {
                     "mcp"
                 };
                 RuntimeTool {
                     replay_key: format!("{implementation}:{name}:v1"),
+                    replay: if name == "read" { "safe" } else { "never" }.into(),
                     name,
                     definition,
-                    replay: "never".into(),
                 }
-            })
-            .map(|mut tool| {
-                if tool.name == "read" {
-                    tool.replay = "safe".into();
-                    tool.replay_key = "builtin:read:v1".into();
-                }
-                tool
             })
             .collect();
         runtime_configuration(
@@ -777,7 +721,7 @@ impl Agent {
             )])?;
 
             let messages = self.messages.clone();
-            let data = match self.call_model(&messages, true, true) {
+            let data = match self.call_model(&messages, true) {
                 Ok(data) => data,
                 Err(error) => {
                     if self.cancel.load(Ordering::SeqCst) {
@@ -903,70 +847,11 @@ impl Agent {
         stop_reason: StopReason,
         configuration: &RuntimeConfiguration,
     ) -> Result<(bool, String), String> {
-        let mut result_entry_id = String::new();
-        for (index, call) in calls.iter().enumerate() {
-            if stop_reason == StopReason::Length {
-                result_entry_id = self.append_pre_execution_result(
-                    step_id,
-                    assistant_entry_id,
-                    index,
-                    call,
-                    "truncated",
-                    crate::session_recovery::SYNTHETIC_TRUNCATED,
-                )?;
-                continue;
-            }
-            let Some(declaration) = tool_declaration(configuration, &call.function.name) else {
-                result_entry_id = self.append_pre_execution_result(
-                    step_id,
-                    assistant_entry_id,
-                    index,
-                    call,
-                    "unknownTool",
-                    crate::session_recovery::SYNTHETIC_UNKNOWN_TOOL,
-                )?;
-                continue;
-            };
-            let Ok(serde_json::Value::Object(arguments)) =
-                serde_json::from_str::<serde_json::Value>(&call.function.arguments)
-            else {
-                result_entry_id = self.append_pre_execution_result(
-                    step_id,
-                    assistant_entry_id,
-                    index,
-                    call,
-                    "invalidArguments",
-                    crate::session_recovery::SYNTHETIC_INVALID_ARGUMENTS,
-                )?;
-                continue;
-            };
-            let parsed = if self
-                .mcp_tools
-                .iter()
-                .any(|tool| tool.name == call.function.name)
-            {
-                Ok(ToolArgs::default_layout())
-            } else {
-                ToolArgs::from_json(&call.function.arguments)
-            };
-            let Ok(args) = parsed else {
-                result_entry_id = self.append_pre_execution_result(
-                    step_id,
-                    assistant_entry_id,
-                    index,
-                    call,
-                    "invalidArguments",
-                    crate::session_recovery::SYNTHETIC_INVALID_ARGUMENTS,
-                )?;
-                continue;
-            };
-            let started_id = uuid7();
-            let result_id = uuid7();
-            let environment = crate::session::environment_identity(FsPath::new(&self.cwd))?;
+        let abort_remaining = |first: usize| {
             let mut aborted_facts = calls
                 .iter()
                 .enumerate()
-                .skip(index)
+                .skip(first)
                 .map(|(pending_index, pending)| {
                     synthetic_tool_result(
                         &uuid7(),
@@ -988,6 +873,64 @@ impl Agent {
                 None,
                 None,
             ));
+            aborted_facts
+        };
+        let mut result_entry_id = String::new();
+        for (index, call) in calls.iter().enumerate() {
+            if stop_reason == StopReason::Length {
+                result_entry_id = self.append_pre_execution_result(
+                    step_id,
+                    assistant_entry_id,
+                    index,
+                    call,
+                    "truncated",
+                )?;
+                continue;
+            }
+            let Some(declaration) = tool_declaration(configuration, &call.function.name) else {
+                result_entry_id = self.append_pre_execution_result(
+                    step_id,
+                    assistant_entry_id,
+                    index,
+                    call,
+                    "unknownTool",
+                )?;
+                continue;
+            };
+            let Ok(serde_json::Value::Object(arguments)) =
+                serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+            else {
+                result_entry_id = self.append_pre_execution_result(
+                    step_id,
+                    assistant_entry_id,
+                    index,
+                    call,
+                    "invalidArguments",
+                )?;
+                continue;
+            };
+            let parsed = if self
+                .mcp_tools
+                .iter()
+                .any(|tool| tool.name == call.function.name)
+            {
+                Ok(ToolArgs::default())
+            } else {
+                ToolArgs::from_json(&call.function.arguments)
+            };
+            let Ok(args) = parsed else {
+                result_entry_id = self.append_pre_execution_result(
+                    step_id,
+                    assistant_entry_id,
+                    index,
+                    call,
+                    "invalidArguments",
+                )?;
+                continue;
+            };
+            let started_id = uuid7();
+            let result_id = uuid7();
+            let environment = crate::session::environment_identity(FsPath::new(&self.cwd))?;
             let started = self
                 .session
                 .as_ref()
@@ -1006,7 +949,7 @@ impl Agent {
                         &environment,
                         &result_id,
                     )],
-                    aborted_facts,
+                    abort_remaining(index),
                 )?;
             if !started {
                 return Ok((true, result_id));
@@ -1021,26 +964,7 @@ impl Agent {
                     crate::session_recovery::SYNTHETIC_INTERRUPTED,
                     "synthetic",
                 )];
-                for (pending_index, pending) in calls.iter().enumerate().skip(index + 1) {
-                    facts.push(synthetic_tool_result(
-                        &uuid7(),
-                        step_id,
-                        assistant_entry_id,
-                        pending_index as u64,
-                        &pending.id,
-                        &pending.function.name,
-                        crate::session_recovery::SYNTHETIC_ABORTED,
-                        "aborted",
-                    ));
-                }
-                facts.push(operation_finished(
-                    &uuid7(),
-                    operation_id,
-                    "run",
-                    "aborted",
-                    None,
-                    None,
-                ));
+                facts.extend(abort_remaining(index + 1));
                 self.session.as_ref().unwrap().append(facts)?;
                 return Ok((true, result_id));
             }
@@ -1055,27 +979,7 @@ impl Agent {
                 args,
             )?;
             if execution.aborted {
-                let mut facts = Vec::new();
-                for (pending_index, pending) in calls.iter().enumerate().skip(index + 1) {
-                    facts.push(synthetic_tool_result(
-                        &uuid7(),
-                        step_id,
-                        assistant_entry_id,
-                        pending_index as u64,
-                        &pending.id,
-                        &pending.function.name,
-                        crate::session_recovery::SYNTHETIC_ABORTED,
-                        "aborted",
-                    ));
-                }
-                facts.push(operation_finished(
-                    &uuid7(),
-                    operation_id,
-                    "run",
-                    "aborted",
-                    None,
-                    None,
-                ));
+                let facts = abort_remaining(index + 1);
                 self.session.as_ref().unwrap().append(facts)?;
                 return Ok((true, result_id));
             }
@@ -1170,8 +1074,9 @@ impl Agent {
         index: usize,
         call: &ToolCall,
         reason: &str,
-        content: &str,
     ) -> Result<String, String> {
+        let content =
+            session_reducer::synthetic_content(reason).ok_or("Unknown synthetic result")?;
         let entry_id = uuid7();
         self.session
             .as_ref()
@@ -1519,87 +1424,34 @@ impl Agent {
         Ok(())
     }
 
-    fn add_usage(&mut self, u: UsageJSON, cache_rate: bool) {
-        self.usage.input += u.input;
-        self.usage.output += u.output;
-        self.usage.cache_read += u.cache_read;
-        self.usage.cache_write += u.cache_write;
-        let prompt = u.input + u.cache_read + u.cache_write;
-        if cache_rate && prompt > 0 {
-            self.usage.cache_hit_rate = u.cache_read as f64 / prompt as f64 * 100.0;
-        }
-    }
-
-    fn model_request(
-        &mut self,
-        messages: &[Message],
-        tools: bool,
-        update_cache_rate: bool,
-    ) -> Result<Option<ModelData>, String> {
-        match self.call_model(messages, tools, update_cache_rate) {
-            Ok(data) => Ok(Some(data)),
-            Err(e) => {
-                if self.cancel.load(Ordering::SeqCst) {
-                    let phase = if tools { "model" } else { "compact" };
-                    self.record_interruption(phase, "")?;
-                    Ok(None)
-                } else {
-                    Err(e)
-                }
-            }
-        }
-    }
-
-    fn call_model(
-        &mut self,
-        messages: &[Message],
-        tools: bool,
-        update_cache_rate: bool,
-    ) -> Result<ModelData, String> {
-        let some_tools = if tools {
-            let mut definitions =
-                serde_json::from_str::<Vec<serde_json::Value>>(tool_definitions_json())
-                    .unwrap_or_default();
-            definitions.retain(|definition| {
-                definition
-                    .pointer("/function/name")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|name| self.local_tools.iter().any(|selected| selected == name))
-            });
-            definitions.extend(self.mcp_tools.iter().map(|tool| {
-                serde_json::json!({
-                    "type": "function",
-                    "function": {
-                        "name": tool.name,
-                        "description": tool.description,
-                        "parameters": tool.parameters
-                    }
-                })
-            }));
-            Some(definitions)
-        } else {
-            None
-        };
+    fn call_model(&mut self, messages: &[Message], tools: bool) -> Result<ModelData, String> {
         let mut body = serde_json::Map::new();
         body.insert("model".into(), serde_json::Value::String(model_name()));
         body.insert(
             "messages".into(),
             serde_json::Value::Array(json_messages(messages)),
         );
-        if let Some(tools) = some_tools {
-            body.insert("tools".into(), serde_json::Value::Array(tools));
+        if tools {
+            body.insert(
+                "tools".into(),
+                serde_json::Value::Array(self.tool_definitions()),
+            );
         }
         let body_str =
             serde_json::to_string(&serde_json::Value::Object(body)).map_err(|e| e.to_string())?;
         let text = request_text_cancellable(&self.client, &self.endpoint, body_str, &self.cancel)?;
         let data = parse_model_body(&text)?;
-        let prompt = data.usage.input + data.usage.cache_read + data.usage.cache_write;
-        self.add_usage(data.usage, update_cache_rate && prompt > 0);
-        if update_cache_rate {
+        let usage = data.usage;
+        self.usage.input += usage.input;
+        self.usage.output += usage.output;
+        self.usage.cache_read += usage.cache_read;
+        self.usage.cache_write += usage.cache_write;
+        if tools {
+            let prompt = usage.input + usage.cache_read + usage.cache_write;
             self.latest_prompt_tokens = prompt;
-        }
-        if update_cache_rate && prompt > 0 {
-            self.usage.cache_hit_rate = data.usage.cache_read as f64 / prompt as f64 * 100.0;
+            if prompt > 0 {
+                self.usage.cache_hit_rate = usage.cache_read as f64 / prompt as f64 * 100.0;
+            }
         }
         Ok(data)
     }
@@ -1618,14 +1470,17 @@ impl Agent {
             tool_call_id: String::new(),
             tool_calls: Vec::new(),
         };
-        self.messages.push(user.clone());
+        self.messages.push(user);
         loop {
             let messages = self.messages.clone();
-            let response = self.model_request(&messages, true, true)?;
-            let Some(data) = response else {
-                return Ok("Operation aborted.".to_string());
+            let data = match self.call_model(&messages, true) {
+                Ok(data) => data,
+                Err(_) if self.cancel.load(Ordering::SeqCst) => {
+                    return Ok("Operation aborted.".into());
+                }
+                Err(error) => return Err(error),
             };
-            let answer = data.message.clone();
+            let answer = data.message;
             self.messages.push(answer.clone());
             if answer.tool_calls.is_empty() {
                 let content = answer.content.unwrap_or_default();
@@ -1645,7 +1500,7 @@ impl Agent {
                     .find(|tool| tool.name == call.function.name);
                 let parsed = if mcp_tool.is_some() {
                     serde_json::from_str::<serde_json::Value>(&call.function.arguments)
-                        .map(|value| (ToolArgs::default_layout(), Some(value)))
+                        .map(|value| (ToolArgs::default(), Some(value)))
                         .map_err(|error| error.to_string())
                 } else {
                     ToolArgs::from_json(&call.function.arguments).map(|args| (args, None))
@@ -1655,9 +1510,9 @@ impl Agent {
                 let event_args = parsed
                     .as_ref()
                     .map(|(args, _)| args.clone())
-                    .unwrap_or_else(|_| ToolArgs::default_layout());
+                    .unwrap_or_default();
                 if data.stop_reason == StopReason::Length {
-                    content = "Error: Tool call arguments were truncated by the model token limit; the tool was not executed.".to_string();
+                    content = session_recovery::SYNTHETIC_TRUNCATED.to_string();
                 } else {
                     match parsed {
                         Ok((args, mcp_arguments)) => {
@@ -1857,7 +1712,7 @@ impl Agent {
             ConditionalAppend::Aborted => return Ok(COMPACTION_ABORTED.into()),
             ConditionalAppend::Inactive => return Ok("Compaction already finished.".into()),
         }
-        let data = match self.call_model(&summary_prompt, false, false) {
+        let data = match self.call_model(&summary_prompt, false) {
             Ok(data)
                 if data.stop_reason == StopReason::Stop
                     && data
@@ -3028,34 +2883,11 @@ fn basename(path: &str) -> String {
 }
 
 pub fn uuid7() -> String {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    uuid7_at(millis)
+    uuid::Uuid::now_v7().to_string()
 }
 
 pub fn uuid7_at(millis: u64) -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let counter = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let pid = std::process::id() as u64;
-    let mut b = [0u8; 16];
-    b[..6].copy_from_slice(&millis.to_be_bytes()[2..]);
-    let random = counter.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ millis.rotate_left(17) ^ pid;
-    b[6..14].copy_from_slice(&random.to_be_bytes());
-    b[14..].copy_from_slice(&(counter as u16 ^ pid as u16).to_be_bytes());
-    b[6] = (b[6] & 0x0f) | 0x70;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    let h = b
-        .iter()
-        .map(|byte| format!("{:02x}", byte))
-        .collect::<String>();
-    format!(
-        "{}-{}-{}-{}-{}",
-        &h[..8],
-        &h[8..12],
-        &h[12..16],
-        &h[16..20],
-        &h[20..]
-    )
+    let ts =
+        uuid::Timestamp::from_unix_time(millis / 1000, (millis % 1000) as u32 * 1_000_000, 0, 0);
+    uuid::Uuid::new_v7(ts).to_string()
 }

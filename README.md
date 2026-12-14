@@ -26,10 +26,10 @@ cd tiny-agent
 安裝想使用的版本：
 
 ```bash
-make install-ts   # Node.js 22+
-make install-go   # Go 1.26+
-make install-py   # Python 3.14+ 與 uv
-make install-rs   # Rust 1.85+
+make install-ts   # Node.js 26.15.0+
+make install-go   # Go 1.27.5+
+make install-py   # Python 3.15.3+ 與 uv 0.13.15+
+make install-rs   # Rust 1.100.1+
 ```
 
 也可以一次安裝四個版本：

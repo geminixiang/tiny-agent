@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use crate::session_reducer::{SessionState, reduce_session};
 
 pub mod facts;
-use crate::{UsageJSON, model_name, uuid7, uuid7_at};
+use crate::{UsageJSON, uuid7, uuid7_at};
 
 pub type SessionFact = Map<String, Value>;
 type CommittedObserver = Arc<dyn Fn(&[SessionFact]) + Send + Sync>;
@@ -77,7 +77,7 @@ impl Session {
         let directory = cwd.join(".tiny-agent/sessions");
         fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
         let directory = fs::canonicalize(directory).map_err(|error| error.to_string())?;
-        let stamp = timestamp_filename(millis);
+        let stamp = crate::timestamp_at(millis).replace([':', '.'], "-");
         let path = directory.join(format!("{stamp}_{id}.jsonl"));
         let header = serde_json::json!({
             "kind": "header",
@@ -185,7 +185,7 @@ impl Session {
                 .map_err(|error| error.to_string())?;
             file.set_permissions(fs::Permissions::from_mode(0o600))
                 .map_err(|error| error.to_string())?;
-            let next_seq = count_facts(&bytes)? + 1;
+            let next_seq = parse_facts(&bytes)?.len() as u64 + 1;
             Ok(Self {
                 id: id.to_string(),
                 path: canonical.clone(),
@@ -362,156 +362,58 @@ impl Session {
         Ok(ConditionalAppend::Inactive)
     }
 
-    pub fn compaction_source(&self, operation_id: &str) -> Result<CompactionSource, String> {
+    fn facts(&self) -> Result<Vec<Value>, String> {
         let inner = self.inner.lock().unwrap();
         if inner.closed {
             return Err("Session is closed".into());
         }
-        let facts = parse_facts(&inner.bytes)?;
+        parse_facts(&inner.bytes)
+    }
+
+    pub fn compaction_source(&self, operation_id: &str) -> Result<CompactionSource, String> {
+        let facts = self.facts()?;
         let record = facts
             .iter()
             .rev()
-            .filter_map(|fact| fact.get("record")?.as_object())
-            .find(|record| {
-                record.get("type").and_then(Value::as_str) == Some("compactionStarted")
-                    && record.get("operationId").and_then(Value::as_str) == Some(operation_id)
-            })
-            .ok_or_else(|| "Compaction record missing".to_string())?;
-        let input_id = record
-            .get("inputThroughEntryId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "Compaction input boundary missing".to_string())?;
-        let ids = |name: &str| -> Result<Vec<String>, String> {
-            record
-                .get(name)
-                .and_then(Value::as_array)
-                .ok_or_else(|| format!("Compaction {name} missing"))?
-                .iter()
-                .map(|value| {
-                    value
-                        .as_str()
-                        .map(str::to_string)
-                        .ok_or_else(|| format!("Compaction {name} is invalid"))
-                })
-                .collect()
-        };
-        let compacted_entry_ids = ids("compactedEntryIds")?;
-        let retained_entry_ids = ids("retainedEntryIds")?;
-        let input_id = input_id.to_string();
-        let mut messages = Vec::new();
-        for fact in facts {
-            if fact.get("kind").and_then(Value::as_str) == Some("entry")
-                && fact
-                    .get("entry")
-                    .and_then(Value::as_object)
-                    .and_then(|entry| entry.get("type"))
-                    .and_then(Value::as_str)
-                    == Some("message")
-            {
-                messages.push((
-                    fact.get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    fact.get("entry")
-                        .and_then(Value::as_object)
-                        .and_then(|entry| entry.get("message"))
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                ));
-            }
-            if fact.get("id").and_then(Value::as_str) == Some(&input_id) {
-                break;
-            }
-        }
+            .map(|fact| &fact["record"])
+            .find(|r| r["type"] == "compactionStarted" && r["operationId"] == operation_id)
+            .ok_or("Compaction record missing")?;
+        let input = &record["inputThroughEntryId"];
+        let ids =
+            |name: &str| serde_json::from_value(record[name].clone()).map_err(|e| e.to_string());
         Ok(CompactionSource {
-            messages,
-            compacted_entry_ids,
-            retained_entry_ids,
+            messages: message_source(&facts, Some(input)),
+            compacted_entry_ids: ids("compactedEntryIds")?,
+            retained_entry_ids: ids("retainedEntryIds")?,
         })
     }
 
     pub fn message_source(&self) -> Result<Vec<(String, Value)>, String> {
-        let inner = self.inner.lock().unwrap();
-        if inner.closed {
-            return Err("Session is closed".into());
-        }
-        Ok(parse_facts(&inner.bytes)?
-            .into_iter()
-            .filter(|fact| {
-                fact.get("kind").and_then(Value::as_str) == Some("entry")
-                    && fact
-                        .get("entry")
-                        .and_then(Value::as_object)
-                        .and_then(|entry| entry.get("type"))
-                        .and_then(Value::as_str)
-                        == Some("message")
-            })
-            .map(|fact| {
-                (
-                    fact.get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    fact.get("entry")
-                        .and_then(Value::as_object)
-                        .and_then(|entry| entry.get("message"))
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                )
-            })
-            .collect())
+        Ok(message_source(&self.facts()?, None))
     }
 
     pub fn latest_assistant_usage(&self) -> Result<Option<UsageJSON>, String> {
-        let inner = self.inner.lock().unwrap();
-        if inner.closed {
-            return Err("Session is closed".into());
-        }
-        let facts = parse_facts(&inner.bytes)?;
-        let mut by_attempt = std::collections::HashMap::new();
-        for fact in &facts {
-            if fact.get("kind").and_then(Value::as_str) != Some("usage") {
-                continue;
-            }
-            let (Some(attempt_id), Some(value)) = (
-                fact.get("attemptId").and_then(Value::as_str),
-                fact.get("usage"),
-            ) else {
-                continue;
-            };
-            if let Ok(usage) = serde_json::from_value::<UsageJSON>(value.clone()) {
-                by_attempt.insert(attempt_id.to_string(), usage);
-            }
-        }
-        for fact in facts.iter().rev() {
-            let Some(entry) = fact.get("entry").and_then(Value::as_object) else {
-                continue;
-            };
-            // A later compaction replaced that context, so its size no longer applies.
-            if fact.get("kind").and_then(Value::as_str) == Some("entry")
-                && entry.get("type").and_then(Value::as_str) == Some("compaction")
-            {
-                return Ok(None);
-            }
-            let role = entry
-                .get("message")
-                .and_then(Value::as_object)
-                .and_then(|message| message.get("role"))
-                .and_then(Value::as_str);
-            if fact.get("kind").and_then(Value::as_str) != Some("entry")
-                || entry.get("type").and_then(Value::as_str) != Some("message")
-                || role != Some("assistant")
-            {
-                continue;
-            }
-            return Ok(entry
-                .get("attemptId")
-                .and_then(Value::as_str)
-                .and_then(|attempt_id| by_attempt.get(attempt_id))
-                .copied());
-        }
-        Ok(None)
+        let facts = self.facts()?;
+        let Some(entry) = facts
+            .iter()
+            .rev()
+            .map(|f| &f["entry"])
+            .find(|e| e["type"] == "compaction" || e["message"]["role"] == "assistant")
+        else {
+            return Ok(None);
+        };
+        let Some(attempt) = entry["attemptId"]
+            .as_str()
+            .filter(|_| entry["type"] == "message")
+        else {
+            return Ok(None);
+        };
+        facts
+            .iter()
+            .rev()
+            .find(|f| f["kind"] == "usage" && f["attemptId"] == attempt)
+            .map(|f| serde_json::from_value(f["usage"].clone()).map_err(|e| e.to_string()))
+            .transpose()
     }
 
     pub fn load(&self) -> Result<SessionState, String> {
@@ -590,40 +492,36 @@ fn append_locked(
     Ok(committed)
 }
 
-fn parse_facts(bytes: &[u8]) -> Result<Vec<Map<String, Value>>, String> {
-    let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+fn parse_facts(bytes: &[u8]) -> Result<Vec<Value>, String> {
     let mut facts = Vec::new();
-    for line in text.trim_end_matches('\n').lines().skip(1) {
-        let value: Value = serde_json::from_str(line).map_err(|error| error.to_string())?;
-        if let Some(transaction) = value.as_array() {
-            for fact in transaction {
-                facts.push(
-                    fact.as_object()
-                        .cloned()
-                        .ok_or_else(|| "Session fact is not an object".to_string())?,
-                );
-            }
-        } else {
-            facts.push(
-                value
-                    .as_object()
-                    .cloned()
-                    .ok_or_else(|| "Session fact is not an object".to_string())?,
-            );
+    for line in bytes
+        .split(|&b| b == b'\n')
+        .skip(1)
+        .filter(|line| !line.is_empty())
+    {
+        match serde_json::from_slice(line).map_err(|e| e.to_string())? {
+            Value::Array(transaction) => facts.extend(transaction),
+            fact => facts.push(fact),
         }
     }
     Ok(facts)
 }
 
-fn count_facts(bytes: &[u8]) -> Result<u64, String> {
-    let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
-    text.trim_end_matches('\n')
-        .lines()
-        .skip(1)
-        .try_fold(0u64, |count, line| {
-            let value: Value = serde_json::from_str(line).map_err(|error| error.to_string())?;
-            Ok(count + value.as_array().map_or(1, |facts| facts.len() as u64))
-        })
+fn message_source(facts: &[Value], through: Option<&Value>) -> Vec<(String, Value)> {
+    let mut messages = Vec::new();
+    for fact in facts {
+        let entry = &fact["entry"];
+        if entry["type"] == "message" {
+            messages.push((
+                fact["id"].as_str().unwrap().to_owned(),
+                entry["message"].clone(),
+            ));
+        }
+        if Some(&fact["id"]) == through {
+            break;
+        }
+    }
+    messages
 }
 
 fn valid_session_id(value: &str) -> bool {
@@ -643,33 +541,4 @@ fn now_millis() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
-}
-
-fn timestamp_filename(millis: u64) -> String {
-    let seconds = (millis / 1_000) as i64;
-    let (year, month, day) = civil_from_days(seconds.div_euclid(86_400));
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}-{:02}-{:02}-{:03}Z",
-        seconds.rem_euclid(86_400) / 3_600,
-        seconds.rem_euclid(3_600) / 60,
-        seconds.rem_euclid(60),
-        millis % 1_000,
-    )
-}
-
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let days = days + 719_468;
-    let era = days.div_euclid(146_097);
-    let doe = days.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if month <= 2 { year + 1 } else { year }, month, day)
-}
-
-pub fn default_model() -> String {
-    model_name()
 }

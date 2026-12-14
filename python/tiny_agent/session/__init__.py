@@ -2,7 +2,6 @@ import asyncio
 import json
 import os
 import re
-import secrets
 import threading
 import time
 import uuid
@@ -19,16 +18,10 @@ _WRITERS_LOCK = threading.Lock()
 
 
 def uuid7(now_ms: int | None = None) -> str:
+    value = uuid.uuid7()
     if now_ms is None:
-        return str(uuid.uuid7())
-
-    value = bytearray(secrets.token_bytes(16))
-    value[:6] = now_ms.to_bytes(6, "big")
-    value[6] = (value[6] & 0x0F) | 0x70
-    value[8] = (value[8] & 0x3F) | 0x80
-
-    encoded = value.hex()
-    return f"{encoded[:8]}-{encoded[8:12]}-{encoded[12:16]}-{encoded[16:20]}-{encoded[20:]}"
+        return str(value)
+    return str(uuid.UUID(bytes=now_ms.to_bytes(6) + value.bytes[6:]))
 
 
 def environment_identity(cwd: Path = ROOT) -> str:
@@ -112,7 +105,7 @@ class Session:
                 if path in _WRITERS:
                     raise ValueError(f"Session is already open for writing: {session_id}")
                 _WRITERS.add(path)
-            return cls(session_id, path, file, data, reduce_session(data), _next_seq(data))
+            return cls(session_id, path, file, data, state, _next_seq(data))
         except Exception:
             file.close()
             raise
@@ -200,10 +193,5 @@ class Session:
 
 
 def _next_seq(data: bytes) -> int:
-    last = 0
-    for line in data.decode("utf-8").splitlines()[1:]:
-        value = json.loads(line)
-        facts = value if isinstance(value, list) else [value]
-        if facts:
-            last = facts[-1]["seq"]
-    return last + 1
+    last = json.loads(data.rstrip(b"\n").rsplit(b"\n", 1)[-1])
+    return (last[-1] if isinstance(last, list) else last).get("seq", 0) + 1

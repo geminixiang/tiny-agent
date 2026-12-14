@@ -2,16 +2,16 @@ package main
 
 import (
 	"bytes"
-	"cmp"
-	"crypto/sha256"
+
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
-	"maps"
+
 	"math"
-	"regexp"
+
 	"slices"
-	"strconv"
+
 	"strings"
 	"unicode/utf8"
 )
@@ -112,7 +112,8 @@ type sessionState struct {
 	Usage                       sessionUsage     `json:"usage"`
 	Operation                   sessionOperation `json:"operation"`
 	RepairedLength              int              `json:"repairedLength"`
-	entryIDs                    []string
+	nextSeq                     int
+	latestAssistantUsage        *Usage
 	resultPairs                 map[string]bool
 	messageFacts                []sessionMessageFact
 	activeContextThroughEntryID string
@@ -138,6 +139,7 @@ type sessionEntryInfo struct {
 	OperationID, StepID, AttemptID string
 }
 type sessionAttempt struct {
+	Usage                          *Usage
 	OperationID, StepID, AttemptID string
 	Attempt                        int
 	Kind                           string
@@ -158,17 +160,15 @@ type sessionToolInfo struct {
 }
 type sessionInternal struct {
 	sessionState
-	NextSeq                     int
-	ActiveContextThroughEntryID string
-	IDs                         map[string]bool
-	Reserved                    map[string]string
-	Entries                     map[string]sessionEntryInfo
-	Records                     map[string]map[string]any
-	Operations                  map[string]*sessionOperationInfo
-	Attempts                    map[string]*sessionAttempt
-	Steps                       map[string][]*sessionAttempt
-	Tools                       map[string]*sessionToolInfo
-	ToolPairs                   map[string]bool
+	IDs        map[string]bool
+	Reserved   map[string]string
+	Entries    map[string]sessionEntryInfo
+	EntryOrder []string
+	Operations map[string]*sessionOperationInfo
+	Attempts   map[string]*sessionAttempt
+	Steps      map[string][]*sessionAttempt
+	Tools      map[string]*sessionToolInfo
+	ToolPairs  map[string]bool
 }
 
 func sessionObject(v any, code string, line int, seq ...int) (map[string]any, error) {
@@ -225,181 +225,18 @@ func sessionDigest(v any) (string, bool) {
 	_, err := hex.DecodeString(s[7:])
 	return s, err == nil
 }
-func sessionFail(code string, line int, seq int) error {
-	if seq > 0 {
-		return corrupt(code, line, seq)
-	}
-	return corrupt(code, line)
-}
-
-var sessionJSONToken = regexp.MustCompile(`^(?:true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)`)
-
-func sessionScanJSON(source []byte) error {
-	index := 0
-	space := func() {
-		for index < len(source) && strings.ContainsRune(" \t\n\r", rune(source[index])) {
-			index++
-		}
-	}
-	var scanString func() (string, error)
-	scanString = func() (string, error) {
-		if index >= len(source) || source[index] != '"' {
-			return "", fmt.Errorf("string")
-		}
-		start := index
-		index++
-		for index < len(source) && source[index] != '"' {
-			if source[index] < 0x20 {
-				return "", fmt.Errorf("control")
-			}
-			if source[index] != '\\' {
-				_, size := utf8.DecodeRune(source[index:])
-				if size == 0 || size == 1 && source[index] >= 0x80 {
-					return "", fmt.Errorf("utf8")
-				}
-				index += size
-				continue
-			}
-			index++
-			if index >= len(source) {
-				return "", fmt.Errorf("escape")
-			}
-			escape := source[index]
-			index++
-			if strings.ContainsRune(`"\\/bfnrt`, rune(escape)) {
-				continue
-			}
-			if escape != 'u' || index+4 > len(source) {
-				return "", fmt.Errorf("escape")
-			}
-			first, err := strconv.ParseUint(string(source[index:index+4]), 16, 16)
-			if err != nil {
-				return "", err
-			}
-			index += 4
-			if first >= 0xdc00 && first <= 0xdfff {
-				return "", fmt.Errorf("lone surrogate")
-			}
-			if first >= 0xd800 && first <= 0xdbff {
-				if index+6 > len(source) || string(source[index:index+2]) != `\u` {
-					return "", fmt.Errorf("lone surrogate")
-				}
-				second, err := strconv.ParseUint(string(source[index+2:index+6]), 16, 16)
-				if err != nil || second < 0xdc00 || second > 0xdfff {
-					return "", fmt.Errorf("lone surrogate")
-				}
-				index += 6
-			}
-		}
-		if index >= len(source) {
-			return "", fmt.Errorf("string")
-		}
-		index++
-		var decoded string
-		if err := json.Unmarshal(source[start:index], &decoded); err != nil {
-			return "", err
-		}
-		return decoded, nil
-	}
-	var value func() error
-	value = func() error {
-		space()
-		if index >= len(source) {
-			return fmt.Errorf("value")
-		}
-		if source[index] == '{' {
-			index++
-			space()
-			keys := map[string]bool{}
-			if index < len(source) && source[index] == '}' {
-				index++
-				return nil
-			}
-			for {
-				space()
-				key, err := scanString()
-				if err != nil || keys[key] {
-					return fmt.Errorf("duplicate or invalid key")
-				}
-				keys[key] = true
-				space()
-				if index >= len(source) || source[index] != ':' {
-					return fmt.Errorf("colon")
-				}
-				index++
-				if err := value(); err != nil {
-					return err
-				}
-				space()
-				if index < len(source) && source[index] == '}' {
-					index++
-					return nil
-				}
-				if index >= len(source) || source[index] != ',' {
-					return fmt.Errorf("comma")
-				}
-				index++
-			}
-		}
-		if source[index] == '[' {
-			index++
-			space()
-			if index < len(source) && source[index] == ']' {
-				index++
-				return nil
-			}
-			for {
-				if err := value(); err != nil {
-					return err
-				}
-				space()
-				if index < len(source) && source[index] == ']' {
-					index++
-					return nil
-				}
-				if index >= len(source) || source[index] != ',' {
-					return fmt.Errorf("comma")
-				}
-				index++
-			}
-		}
-		if source[index] == '"' {
-			_, err := scanString()
-			return err
-		}
-		match := sessionJSONToken.Find(source[index:])
-		if len(match) == 0 {
-			return fmt.Errorf("value")
-		}
-		index += len(match)
-		return nil
-	}
-	if err := value(); err != nil {
-		return err
-	}
-	space()
-	if index != len(source) {
-		return fmt.Errorf("trailing")
-	}
-	return nil
-}
 
 func sessionDecode(source []byte) (any, error) {
-	if err := sessionScanJSON(source); err != nil {
-		return nil, err
+	if !jsontext.Value(source).IsValid() {
+		return nil, fmt.Errorf("invalid JSON")
 	}
 	dec := json.NewDecoder(bytes.NewReader(source))
 	dec.UseNumber()
 	var value any
-	if err := dec.Decode(&value); err != nil {
-		return nil, err
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); err == nil {
-		return nil, fmt.Errorf("extra JSON")
-	}
-	return value, nil
+	err := dec.Decode(&value)
+	return value, err
 }
+
 func sessionJSONEqual(a, b any) bool {
 	x, _ := json.Marshal(a)
 	y, _ := json.Marshal(b)
@@ -477,48 +314,6 @@ func sessionParseMessage(v any, line, seq int) (sessionMessage, error) {
 	return m, nil
 }
 
-func sessionClone(s *sessionInternal) *sessionInternal {
-	n := *s
-	n.Transcript = slices.Clone(s.Transcript)
-	n.ActiveContext = slices.Clone(s.ActiveContext)
-	n.IDs = maps.Clone(s.IDs)
-	n.Reserved = maps.Clone(s.Reserved)
-	n.Entries = maps.Clone(s.Entries)
-	n.Records = maps.Clone(s.Records)
-	n.Operations = map[string]*sessionOperationInfo{}
-	for k, v := range s.Operations {
-		x := *v
-		n.Operations[k] = &x
-	}
-	n.Attempts = map[string]*sessionAttempt{}
-	for k, v := range s.Attempts {
-		x := *v
-		x.Configuration.Tools = slices.Clone(v.Configuration.Tools)
-		n.Attempts[k] = &x
-	}
-	n.Steps = map[string][]*sessionAttempt{}
-	for k, list := range s.Steps {
-		for _, old := range list {
-			n.Steps[k] = append(n.Steps[k], n.Attempts[old.AttemptID])
-		}
-	}
-	n.Tools = map[string]*sessionToolInfo{}
-	for k, v := range s.Tools {
-		x := *v
-		n.Tools[k] = &x
-	}
-	n.ToolPairs = maps.Clone(s.ToolPairs)
-	if s.Operation.Step != nil {
-		x := *s.Operation.Step
-		x.ConfigurationSnapshot.Tools = slices.Clone(s.Operation.Step.ConfigurationSnapshot.Tools)
-		n.Operation.Step = &x
-	}
-	n.Operation.ToolCalls = slices.Clone(s.Operation.ToolCalls)
-	n.Operation.compactedEntryIDs = slices.Clone(s.Operation.compactedEntryIDs)
-	n.Operation.retainedEntryIDs = slices.Clone(s.Operation.retainedEntryIDs)
-	return &n
-}
-
 func sessionReserve(s *sessionInternal, v any, line, seq int, kind string) (string, error) {
 	key, ok := sessionID(v)
 	if !ok {
@@ -529,76 +324,6 @@ func sessionReserve(s *sessionInternal, v any, line, seq int, kind string) (stri
 	}
 	s.Reserved[key] = kind
 	return key, nil
-}
-func sessionCanonicalString(value string) string {
-	var out strings.Builder
-	out.WriteByte('"')
-	for _, character := range value {
-		switch character {
-		case '\\':
-			out.WriteString(`\\`)
-		case '"':
-			out.WriteString(`\"`)
-		case '\b':
-			out.WriteString(`\b`)
-		case '\t':
-			out.WriteString(`\t`)
-		case '\n':
-			out.WriteString(`\n`)
-		case '\f':
-			out.WriteString(`\f`)
-		case '\r':
-			out.WriteString(`\r`)
-		default:
-			if character < 0x20 {
-				fmt.Fprintf(&out, `\u%04x`, character)
-			} else {
-				out.WriteRune(character)
-			}
-		}
-	}
-	out.WriteByte('"')
-	return out.String()
-}
-
-func sessionCanonical(v any) (string, error) {
-	switch x := v.(type) {
-	case nil, bool, json.Number:
-		b, err := json.Marshal(x)
-		return string(b), err
-	case string:
-		return sessionCanonicalString(x), nil
-	case []sessionToolDeclaration:
-		a := make([]any, len(x))
-		for i, v := range x {
-			a[i] = map[string]any{"name": v.Name, "definitionDigest": v.DefinitionDigest}
-		}
-		return sessionCanonical(a)
-	case []any:
-		parts := make([]string, len(x))
-		for i, v := range x {
-			p, e := sessionCanonical(v)
-			if e != nil {
-				return "", e
-			}
-			parts[i] = p
-		}
-		return "[" + strings.Join(parts, ",") + "]", nil
-	case map[string]any:
-		keys := slices.Sorted(maps.Keys(x))
-		parts := make([]string, len(keys))
-		for i, k := range keys {
-			a, _ := sessionCanonical(k)
-			b, e := sessionCanonical(x[k])
-			if e != nil {
-				return "", e
-			}
-			parts[i] = a + ":" + b
-		}
-		return "{" + strings.Join(parts, ",") + "}", nil
-	default:
-		return "", fmt.Errorf("unsupported")
-	}
 }
 func parseSessionConfiguration(v any, line, seq int) (sessionConfiguration, error) {
 	m, e := sessionObject(v, "INVALID_FACT", line, seq)
@@ -638,13 +363,10 @@ func parseSessionConfiguration(v any, line, seq int) (sessionConfiguration, erro
 	return out, nil
 }
 func sessionConfigurationDigest(c sessionConfiguration) string {
-	tools := make([]any, len(c.Tools))
-	for i, t := range c.Tools {
-		tools[i] = map[string]any{"name": t.Name, "definitionDigest": t.DefinitionDigest}
+	if c.Tools == nil {
+		c.Tools = []sessionToolDeclaration{}
 	}
-	raw, _ := sessionCanonical(map[string]any{"model": c.Model, "systemPromptDigest": c.SystemPromptDigest, "tools": tools, "adapterIdentity": c.AdapterIdentity, "routingIdentity": c.RoutingIdentity, "outputOptionsDigest": c.OutputOptionsDigest})
-	sum := sha256.Sum256([]byte(raw))
-	return "sha256:" + hex.EncodeToString(sum[:])
+	return digestValue(c)
 }
 
 func getSessionOperation(s *sessionInternal, v any, line, seq int) (string, *sessionOperationInfo, error) {
@@ -681,21 +403,9 @@ var syntheticContent = map[string]string{
 	"interrupted":      "Operation interrupted after execution status became unknown; the tool was not replayed.",
 }
 
-func sessionCanonicalValue(v any) (string, error) {
-	switch x := v.(type) {
-	case nil, bool, json.Number:
-		b, err := json.Marshal(x)
-		return string(b), err
-	case string, []any, map[string]any:
-		return sessionCanonical(x)
-	default:
-		return "", fmt.Errorf("unsupported")
-	}
-}
-
-func sessionSourceDigest(s *sessionInternal, inputID string) (string, error) {
+func sessionSourceDigest(s *sessionInternal, inputID string) string {
 	source := []any{}
-	ids := slices.SortedFunc(maps.Keys(s.Entries), sessionEntryOrder(s))
+	ids := s.EntryOrder
 	for _, id := range ids {
 		entry := s.Entries[id].Entry
 		if entry["type"] == "message" {
@@ -705,12 +415,7 @@ func sessionSourceDigest(s *sessionInternal, inputID string) (string, error) {
 			break
 		}
 	}
-	canonical, err := sessionCanonicalValue(source)
-	if err != nil {
-		return "", err
-	}
-	digest := sha256.Sum256([]byte(canonical))
-	return "sha256:" + hex.EncodeToString(digest[:]), nil
+	return digestValue(source)
 }
 
 func validateSyntheticContent(reason, content string, line, seq int) error {
@@ -870,7 +575,7 @@ func sessionApplyEntry(s *sessionInternal, f map[string]any, line, seq int) erro
 		}
 		s.Transcript = append(s.Transcript, msg)
 		s.ActiveContext = append(s.ActiveContext, msg)
-		s.ActiveContextThroughEntryID = factID
+		s.activeContextThroughEntryID = factID
 		info := sessionEntryInfo{Entry: entry}
 		if role == "assistant" {
 			a := s.Attempts[entry["attemptId"].(string)]
@@ -912,11 +617,7 @@ func sessionApplyEntry(s *sessionInternal, f map[string]any, line, seq int) erro
 	if !ok {
 		return corrupt("INVALID_FACT", line, seq)
 	}
-	ids := slices.SortedFunc(maps.Keys(s.Entries), sessionEntryOrder(s)) // insertion order recovered below from recorded synthetic seq
-	// Maps do not preserve insertion order; derive expected retained entries from transcript order via explicit entry sequence metadata.
-	slices.SortStableFunc(ids, func(a, b string) int {
-		return cmp.Compare(s.Entries[a].Entry["_seq"].(int), s.Entries[b].Entry["_seq"].(int))
-	})
+	ids := s.EntryOrder
 	boundary, inputBoundary := -1, -1
 	for i, id := range ids {
 		if id == through {
@@ -962,7 +663,7 @@ func sessionApplyEntry(s *sessionInternal, f map[string]any, line, seq int) erro
 	}
 	s.ActiveContext = []sessionMessage{{"role": "user", "content": "[Compacted history]\n" + summary}}
 	s.ActiveContext = append(s.ActiveContext, retained...)
-	s.ActiveContextThroughEntryID = s.Operation.InputThroughEntryID
+	s.activeContextThroughEntryID = s.Operation.InputThroughEntryID
 	a := s.Attempts[s.Operation.Step.AttemptID]
 	if a == nil || a.Closed || a.Kind != "compaction" {
 		return corrupt("INVALID_TRANSITION", line, seq)
@@ -975,19 +676,6 @@ func sessionApplyEntry(s *sessionInternal, f map[string]any, line, seq int) erro
 	s.Entries[factID] = sessionEntryInfo{Entry: entry, OperationID: key, StepID: a.StepID, AttemptID: a.AttemptID}
 	return nil
 }
-func sessionEntryOrder(s *sessionInternal) func(string, string) int {
-	return func(a, b string) int {
-		return cmp.Compare(sessionSeqOfEntry(s.Entries[a].Entry), sessionSeqOfEntry(s.Entries[b].Entry))
-	}
-}
-
-func sessionSeqOfEntry(m map[string]any) int {
-	if n, ok := m["_seq"].(int); ok {
-		return n
-	}
-	return 0
-}
-
 func sessionApplyRecord(s *sessionInternal, f map[string]any, line, seq int) error {
 	if !sessionExact(f, "kind", "seq", "id", "timestamp", "record") {
 		return corrupt("INVALID_FACT", line, seq)
@@ -1017,7 +705,6 @@ func sessionApplyRecord(s *sessionInternal, f map[string]any, line, seq int) err
 		}
 		s.Operations[op] = &sessionOperationInfo{Kind: "run", InputThroughEntryID: input}
 		s.Operation = sessionOperation{Kind: "run", OperationID: op, InputEntryID: input, ToolCalls: []sessionToolState{}}
-		s.Records[fid] = r
 		return nil
 	}
 	if typ == "compactionStarted" {
@@ -1046,7 +733,7 @@ func sessionApplyRecord(s *sessionInternal, f map[string]any, line, seq int) err
 		}
 		partition := slices.Concat(compactedRaw, retainedRaw)
 		expected := []string{}
-		ids := slices.SortedFunc(maps.Keys(s.Entries), sessionEntryOrder(s))
+		ids := s.EntryOrder
 		for _, id := range ids {
 			if s.Entries[id].Entry["type"] == "message" {
 				expected = append(expected, id)
@@ -1077,13 +764,11 @@ func sessionApplyRecord(s *sessionInternal, f map[string]any, line, seq int) err
 		if !ok {
 			return corrupt("INVALID_FACT", line, seq)
 		}
-		expectedDigest, e := sessionSourceDigest(s, input)
-		if e != nil || digest != expectedDigest {
+		if digest != sessionSourceDigest(s, input) {
 			return corrupt("INVALID_REFERENCE", line, seq)
 		}
 		s.Operations[op] = &sessionOperationInfo{Kind: "compaction", InputThroughEntryID: input, ResultEntryID: result}
 		s.Operation = sessionOperation{Kind: "compaction", OperationID: op, InputThroughEntryID: input, ResultEntryID: result, compactedEntryIDs: compacted, retainedEntryIDs: retained}
-		s.Records[fid] = r
 		return nil
 	}
 	if typ == "stepAttempt" {
@@ -1132,7 +817,7 @@ func sessionApplyRecord(s *sessionInternal, f map[string]any, line, seq int) err
 		if _, ok := s.Entries[contextID]; !ok {
 			return corrupt("INVALID_REFERENCE", line, seq)
 		}
-		if attempt == 1 && contextID != s.ActiveContextThroughEntryID {
+		if attempt == 1 && contextID != s.activeContextThroughEntryID {
 			return corrupt("INVALID_TRANSITION", line, seq)
 		}
 		config, e := parseSessionConfiguration(r["configurationSnapshot"], line, seq)
@@ -1171,7 +856,6 @@ func sessionApplyRecord(s *sessionInternal, f map[string]any, line, seq int) err
 		s.Steps[step] = append(prior, a)
 		found.LatestStepID = step
 		s.Operation.Step = &sessionStep{OperationID: op, StepID: step, AttemptID: aid, Attempt: attempt, StepKind: kind, Status: "attempting", ContextThroughEntryID: contextID, ConfigurationSnapshot: config, ConfigurationDigest: digest}
-		s.Records[fid] = r
 		return nil
 	}
 	if typ == "stepFailed" {
@@ -1204,7 +888,6 @@ func sessionApplyRecord(s *sessionInternal, f map[string]any, line, seq int) err
 		if s.Operation.Step != nil && s.Operation.Step.AttemptID == aid {
 			s.Operation.Step.Status = "failed"
 		}
-		s.Records[fid] = r
 		return nil
 	}
 	if typ == "toolStarted" {
@@ -1277,7 +960,6 @@ func sessionApplyRecord(s *sessionInternal, f map[string]any, line, seq int) err
 		s.Tools[fid] = tool
 		s.ToolPairs[pair] = true
 		s.Operation.ToolCalls = append(s.Operation.ToolCalls, tool.sessionToolState)
-		s.Records[fid] = r
 		return nil
 	}
 	if typ == "abortRequested" {
@@ -1294,7 +976,6 @@ func sessionApplyRecord(s *sessionInternal, f map[string]any, line, seq int) err
 			return corrupt("INVALID_TRANSITION", line, seq)
 		}
 		s.Operation.AbortRequested = true
-		s.Records[fid] = r
 		return nil
 	}
 	if typ != "operationFinished" || !sessionExact(r, "type", "operationId", "operationKind", "outcome", "completion", "finalEntryId", "error") {
@@ -1388,7 +1069,6 @@ func sessionApplyRecord(s *sessionInternal, f map[string]any, line, seq int) err
 	}
 	found.Finished = true
 	s.Operation = sessionOperation{Kind: "idle"}
-	s.Records[fid] = r
 	return nil
 }
 
@@ -1423,6 +1103,10 @@ func sessionApplyUsage(s *sessionInternal, f map[string]any, line, seq int) erro
 	if e != nil || !sessionExact(u, "input", "output", "cacheRead", "cacheWrite") {
 		return corrupt("INVALID_FACT", line, seq)
 	}
+	if ha {
+		usage, _ := lifecycleUsage(u)
+		s.Attempts[f["attemptId"].(string)].Usage = &usage
+	}
 	vals := []*int64{&s.Usage.Input, &s.Usage.Output, &s.Usage.CacheRead, &s.Usage.CacheWrite}
 	for i, k := range []string{"input", "output", "cacheRead", "cacheWrite"} {
 		n, ok := sessionInt64(u[k], 0)
@@ -1443,7 +1127,7 @@ func sessionApplyFact(s *sessionInternal, v any, line int) error {
 	if !ok {
 		return corrupt("INVALID_FACT", line)
 	}
-	if seq != s.NextSeq {
+	if seq != s.nextSeq {
 		return corrupt("SEQ_MISMATCH", line, seq)
 	}
 	fid, ok := sessionID(f["id"])
@@ -1461,7 +1145,7 @@ func sessionApplyFact(s *sessionInternal, v any, line int) error {
 		if e := sessionApplyEntry(s, f, line, seq); e != nil {
 			return e
 		}
-		s.Entries[fid] = sessionAttachSeq(s.Entries[fid], seq)
+		s.EntryOrder = append(s.EntryOrder, fid)
 	} else if kind == "record" {
 		if e := sessionApplyRecord(s, f, line, seq); e != nil {
 			return e
@@ -1477,15 +1161,8 @@ func sessionApplyFact(s *sessionInternal, v any, line int) error {
 		return corrupt("DUPLICATE_ID", line, seq)
 	}
 	s.IDs[fid] = true
-	s.NextSeq++
+	s.nextSeq++
 	return nil
-}
-func sessionAttachSeq(info sessionEntryInfo, seq int) sessionEntryInfo {
-	if info.Entry != nil {
-		info.Entry = maps.Clone(info.Entry)
-		info.Entry["_seq"] = seq
-	}
-	return info
 }
 func sessionValidateTranscript(messages []sessionMessage, line, seq int) error {
 	pending := map[string]bool{}
@@ -1576,7 +1253,7 @@ func reduceSession(data []byte) (sessionState, error) {
 	if !ok || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
 		return sessionState{}, corrupt("INVALID_HEADER", 1)
 	}
-	s := &sessionInternal{sessionState: sessionState{Header: sessionHeader{id, created, cw, provider, model, environment}, Transcript: []sessionMessage{}, ActiveContext: []sessionMessage{}, Operation: sessionOperation{Kind: "idle"}, RepairedLength: last + 1}, NextSeq: 1, IDs: map[string]bool{}, Reserved: map[string]string{}, Entries: map[string]sessionEntryInfo{}, Records: map[string]map[string]any{}, Operations: map[string]*sessionOperationInfo{}, Attempts: map[string]*sessionAttempt{}, Steps: map[string][]*sessionAttempt{}, Tools: map[string]*sessionToolInfo{}, ToolPairs: map[string]bool{}}
+	s := &sessionInternal{sessionState: sessionState{Header: sessionHeader{id, created, cw, provider, model, environment}, Transcript: []sessionMessage{}, ActiveContext: []sessionMessage{}, Operation: sessionOperation{Kind: "idle"}, RepairedLength: last + 1, nextSeq: 1}, IDs: map[string]bool{}, Reserved: map[string]string{}, Entries: map[string]sessionEntryInfo{}, Operations: map[string]*sessionOperationInfo{}, Attempts: map[string]*sessionAttempt{}, Steps: map[string][]*sessionAttempt{}, Tools: map[string]*sessionToolInfo{}, ToolPairs: map[string]bool{}}
 	for i := 1; i < len(lines); i++ {
 		line := i + 1
 		v, e := parse(lines[i], line)
@@ -1590,35 +1267,34 @@ func reduceSession(data []byte) (sessionState, error) {
 		if len(tx) == 0 {
 			return sessionState{}, corrupt("EMPTY_TRANSACTION", line)
 		}
-		next := sessionClone(s)
 		for _, fact := range tx {
-			if e := sessionApplyFact(next, fact, line); e != nil {
+			if e := sessionApplyFact(s, fact, line); e != nil {
 				return sessionState{}, e
 			}
 		}
-		if e := sessionValidateTranscript(next.Transcript, line, next.NextSeq-1); e != nil {
+		if e := sessionValidateTranscript(s.Transcript, line, s.nextSeq-1); e != nil {
 			return sessionState{}, e
 		}
-		s = next
 	}
-	clean := func(messages []sessionMessage) []sessionMessage { return slices.Clone(messages) }
-	ids := slices.SortedFunc(maps.Keys(s.Entries), sessionEntryOrder(s))
-	entryIDs := make([]string, 0, len(s.Transcript))
-	resultPairs := map[string]bool{}
-	messageFacts := make([]sessionMessageFact, 0, len(s.Transcript))
-	for _, id := range ids {
+	s.resultPairs = map[string]bool{}
+	for _, id := range s.EntryOrder {
 		entry := s.Entries[id].Entry
-		if entry["type"] != "message" {
+		if entry["type"] == "compaction" {
+			s.latestAssistantUsage = nil
 			continue
 		}
-		entryIDs = append(entryIDs, id)
-		message, _ := sessionParseMessage(entry["message"], 0, 0)
-		messageFacts = append(messageFacts, sessionMessageFact{ID: id, Message: message})
-		if assistantID, ok := entry["assistantEntryId"].(string); ok {
-			if index, ok := sessionInt(entry["toolIndex"], 0); ok {
-				resultPairs[fmt.Sprintf("%s:%d", assistantID, index)] = true
+		message := sessionMessage(entry["message"].(map[string]any))
+		s.messageFacts = append(s.messageFacts, sessionMessageFact{ID: id, Message: message})
+		if message["role"] == "assistant" {
+			s.latestAssistantUsage = nil
+			if attempt := s.Attempts[stringValue(entry["attemptId"])]; attempt != nil {
+				s.latestAssistantUsage = attempt.Usage
 			}
 		}
+		if assistantID, ok := entry["assistantEntryId"].(string); ok {
+			index, _ := sessionInt(entry["toolIndex"], 0)
+			s.resultPairs[fmt.Sprintf("%s:%d", assistantID, index)] = true
+		}
 	}
-	return sessionState{Header: s.Header, Transcript: clean(s.Transcript), ActiveContext: clean(s.ActiveContext), Usage: s.Usage, Operation: s.Operation, RepairedLength: s.RepairedLength, entryIDs: entryIDs, resultPairs: resultPairs, messageFacts: messageFacts, activeContextThroughEntryID: s.ActiveContextThroughEntryID}, nil
+	return s.sessionState, nil
 }

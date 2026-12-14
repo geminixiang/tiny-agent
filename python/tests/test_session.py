@@ -34,7 +34,7 @@ class SessionStoreTest(unittest.TestCase):
                 Session.open(session.id, cwd)
             self.assertEqual(stat.S_IMODE(session.path.stat().st_mode), 0o600)
             user = {"kind": "entry", "entry": {"type": "message", "message": {"role": "user", "content": "hi"}}}
-            operation = session.append(user)[0]["id"]
+            session.append(user)
             session.path.write_bytes(session.path.read_bytes() + b'{"torn"')
             session.close()
             opened = Session.open(session.id, cwd)

@@ -13,10 +13,10 @@ jobs:
     name: TypeScript and book
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
         with:
-          node-version: 24
+          node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: |
             typescript/package-lock.json
@@ -31,20 +31,20 @@ jobs:
     name: Python
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
-      - run: uv run --project python --python 3.14 python -m unittest discover -s python/tests
+      - run: uv run --project python --python 3.15.3 python -m unittest discover -s python/tests
 
   go:
     name: Go
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
-          go-version: '1.25.x'
+          go-version-file: go/go.mod
           cache-dependency-path: go/go.sum
       - run: go -C go test ./... -skip '^TestCrash_'
 
@@ -52,6 +52,5 @@ jobs:
     name: Rust
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7.0.1
       - run: cd rust && cargo test --locked

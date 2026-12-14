@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomUUIDv7 } from "node:crypto";
 import { constants } from "node:fs";
 import { mkdir, open, readdir, realpath } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
@@ -11,19 +11,20 @@ export type CommittedObserver = (facts: readonly SessionFact[]) => void;
 
 const writers = new Set<string>();
 
-// prettier-ignore
-export function uuid7(now = Date.now()) { const bytes = randomBytes(16); let time = BigInt(now); for (let index = 5; index >= 0; index--) { bytes[index] = Number(time & 0xffn); time >>= 8n; } bytes[6] = (bytes[6] & 15) | 0x70; bytes[8] = (bytes[8] & 63) | 0x80; const hex = bytes.toString("hex"); return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`; }
+export function uuid7(now?: number): string {
+    const id = randomUUIDv7();
+    if (now === undefined) return id;
+    const time = now.toString(16).padStart(12, "0");
+    return `${time.slice(0, 8)}-${time.slice(8)}${id.slice(13)}`;
+}
 
 export async function environmentIdentity(cwd: string) {
     return environmentIdentityOverride() || (await realpath(cwd));
 }
 
-function countFacts(bytes: Uint8Array) {
-    const lines = new TextDecoder("utf8", { fatal: true }).decode(bytes).trimEnd().split("\n").slice(1);
-    return lines.reduce((count, line) => {
-        const transaction: unknown = JSON.parse(line);
-        return count + (Array.isArray(transaction) ? transaction.length : 1);
-    }, 0);
+function readFacts(bytes: Uint8Array): SessionFact[] {
+    const lines = new TextDecoder().decode(bytes).trimEnd().split("\n").slice(1);
+    return lines.flatMap<SessionFact>((line) => JSON.parse(line) as SessionFact | SessionFact[]);
 }
 
 export class SessionStore {
@@ -102,7 +103,7 @@ export class SessionStore {
                 bytes = bytes.subarray(0, state.repairedLength);
             }
             await handle.chmod(0o600);
-            return new SessionStore(id, path, handle, bytes, countFacts(bytes) + 1, reduceSession(bytes));
+            return new SessionStore(id, path, handle, bytes, readFacts(bytes).length + 1, state);
         } catch (error) {
             writers.delete(path);
             await handle.close();
@@ -147,11 +148,7 @@ export class SessionStore {
 
     async facts() {
         await this.queue;
-        const lines = new TextDecoder("utf8", { fatal: true }).decode(this.bytes).trimEnd().split("\n").slice(1);
-        return lines.flatMap((line) => {
-            const transaction = JSON.parse(line) as SessionFact | SessionFact[];
-            return Array.isArray(transaction) ? transaction : [transaction];
-        });
+        return readFacts(this.bytes);
     }
 
     async load() {

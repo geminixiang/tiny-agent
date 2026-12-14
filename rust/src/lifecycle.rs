@@ -505,7 +505,7 @@ impl ExecutionLifecycle {
 fn string(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_string()
 }
-fn now_millis() -> u64 {
+pub(crate) fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -521,25 +521,10 @@ fn parse_timestamp(value: &str) -> u64 {
     timestamp_millis(value).unwrap_or_else(now_millis)
 }
 pub fn timestamp_millis(value: &str) -> Option<u64> {
-    let date = value.strip_suffix('Z')?;
-    let (date, time) = date.split_once('T')?;
-    let mut d = date.split('-').map(|part| part.parse::<i64>().ok());
-    let (year, month, day) = (d.next()??, d.next()??, d.next()??);
-    let (clock, millis) = time.split_once('.').unwrap_or((time, "0"));
-    let mut t = clock.split(':').map(|part| part.parse::<i64>().ok());
-    let (hour, minute, second) = (t.next()??, t.next()??, t.next()??);
-    let days = days_from_civil(year, month, day);
-    let fraction = format!("{millis:0<3}")[..3].parse::<i64>().ok()?;
-    Some(((days * 86_400 + hour * 3_600 + minute * 60 + second) * 1000 + fraction) as u64)
+    let parsed = chrono::DateTime::parse_from_rfc3339(value).ok()?;
+    parsed.timestamp_millis().try_into().ok()
 }
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = year - i64::from(month <= 2);
-    let era = year.div_euclid(400);
-    let yoe = year - era * 400;
-    let mp = month + if month > 2 { -3 } else { 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
-}
+
 fn duration(start: u64, end: u64) -> f64 {
     end.saturating_sub(start) as f64
 }

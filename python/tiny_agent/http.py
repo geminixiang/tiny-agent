@@ -13,103 +13,13 @@ def remaining(deadline: float) -> float:
     return value
 
 
-class FramedHttpBody:
-    def __init__(
-        self,
-        reader: asyncio.StreamReader,
-        deadline: float,
-        max_body_bytes: int,
-        invalid_message: str,
-        too_large_message: str,
-        framing: str,
-        content_length: int | None,
-        header_bytes: int,
-    ):
-        self.reader, self.deadline, self.max_body_bytes = reader, deadline, max_body_bytes
-        self.invalid_message, self.too_large_message = invalid_message, too_large_message
-        self.framing, self.content_length, self.header_bytes = framing, content_length, header_bytes
-        self.decoded_bytes, self.finished = 0, False
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self) -> bytes:
-        if self.finished:
-            raise StopAsyncIteration
-        if self.framing == "chunked":
-            return await self._read_chunk()
-        if self.framing == "content-length":
-            self.finished = True
-            length = self.content_length or 0
-            if not length:
-                raise StopAsyncIteration
-            self.decoded_bytes = length
-            return await self._read_exactly(length)
-
-        chunk = await asyncio.wait_for(
-            self.reader.read(min(65_536, self.max_body_bytes + 1 - self.decoded_bytes)),
-            remaining(self.deadline),
-        )
-        if not chunk:
-            self.finished = True
-            raise StopAsyncIteration
-        self.decoded_bytes += len(chunk)
-        if self.decoded_bytes > self.max_body_bytes:
-            raise RuntimeError(self.too_large_message)
-        return chunk
-
-    async def read(self) -> bytes:
-        body = bytearray()
-        async for chunk in self:
-            body.extend(chunk)
-        return bytes(body)
-
-    async def _read_line(self) -> bytes:
-        try:
-            line = await asyncio.wait_for(self.reader.readline(), remaining(self.deadline))
-        except asyncio.LimitOverrunError, ValueError:
-            raise RuntimeError(self.invalid_message) from None
-        self.header_bytes += len(line)
-        if not line or self.header_bytes > MAX_HTTP_HEADER_BYTES or not line.endswith(b"\r\n"):
-            raise RuntimeError(self.invalid_message)
-        return line
-
-    async def _read_exactly(self, size: int) -> bytes:
-        try:
-            return await asyncio.wait_for(self.reader.readexactly(size), remaining(self.deadline))
-        except asyncio.IncompleteReadError:
-            raise RuntimeError(self.invalid_message) from None
-
-    async def _read_chunk(self) -> bytes:
-        line = await self._read_line()
-        size_text = line[:-2].split(b";", 1)[0].strip()
-        if not size_text or not re.fullmatch(rb"[0-9A-Fa-f]+", size_text):
-            raise RuntimeError(self.invalid_message)
-        size = int(size_text, 16)
-        if size > self.max_body_bytes - self.decoded_bytes:
-            raise RuntimeError(self.too_large_message)
-        if size:
-            chunk = await self._read_exactly(size)
-            if await self._read_exactly(2) != b"\r\n":
-                raise RuntimeError(self.invalid_message)
-            self.decoded_bytes += size
-            return chunk
-        while True:
-            trailer = await self._read_line()
-            if trailer == b"\r\n":
-                self.finished = True
-                raise StopAsyncIteration
-            if trailer[:1] in (b" ", b"\t") or b":" not in trailer:
-                raise RuntimeError(self.invalid_message)
-
-
-async def read_http_response_headers(
+async def read_http_response(
     reader: asyncio.StreamReader,
     deadline: float,
     max_body_bytes: int,
     invalid_message: str,
     too_large_message: str,
-) -> tuple[int, dict[str, str], FramedHttpBody]:
+) -> tuple[int, dict[str, str], bytes]:
     header_bytes = 0
 
     async def read_line() -> bytes:
@@ -151,73 +61,67 @@ async def read_http_response_headers(
         raise RuntimeError(invalid_message)
     headers = {name: ", ".join(items) for name, items in values.items()}
 
-    framing = "eof"
-    content_length = None
-    if transfer_encodings:
-        codings = [coding.strip().lower() for value in transfer_encodings for coding in value.split(",")]
-        if codings != ["chunked"]:
+    async def read_exactly(size: int) -> bytes:
+        try:
+            return await asyncio.wait_for(reader.readexactly(size), remaining(deadline))
+        except asyncio.IncompleteReadError:
+            raise RuntimeError(invalid_message) from None
+
+    if content_lengths:
+        lengths = {part.strip() for item in content_lengths for part in item.split(",")}
+        if len(lengths) != 1 or not (length := lengths.pop()).isdigit():
             raise RuntimeError(invalid_message)
-        framing = "chunked"
-    elif content_lengths:
-        normalized = [value.strip() for item in content_lengths for value in item.split(",")]
-        if not normalized or any(not value.isdigit() for value in normalized) or len(set(normalized)) != 1:
-            raise RuntimeError(invalid_message)
-        content_length = int(normalized[0])
-        if content_length > max_body_bytes:
+        size = int(length)
+        if size > max_body_bytes:
             raise RuntimeError(too_large_message)
-        framing = "content-length"
+        return status, headers, await read_exactly(size)
 
-    body = FramedHttpBody(
-        reader,
-        deadline,
-        max_body_bytes,
-        invalid_message,
-        too_large_message,
-        framing,
-        content_length,
-        header_bytes,
-    )
-    return status, headers, body
+    body = bytearray()
+    if transfer_encodings:
+        if headers["transfer-encoding"].lower() != "chunked":
+            raise RuntimeError(invalid_message)
+        while True:
+            size_text = (await read_line())[:-2].partition(b";")[0].strip()
+            if not re.fullmatch(rb"[0-9A-Fa-f]+", size_text):
+                raise RuntimeError(invalid_message)
+            size = int(size_text, 16)
+            if not size:
+                break
+            if len(body) + size > max_body_bytes:
+                raise RuntimeError(too_large_message)
+            body.extend(await read_exactly(size))
+            if await read_exactly(2) != b"\r\n":
+                raise RuntimeError(invalid_message)
+        while (trailer := await read_line()) != b"\r\n":
+            if trailer[:1] in (b" ", b"\t") or b":" not in trailer:
+                raise RuntimeError(invalid_message)
+        return status, headers, bytes(body)
 
-
-async def read_http_response(
-    reader: asyncio.StreamReader,
-    deadline: float,
-    max_body_bytes: int,
-    invalid_message: str,
-    too_large_message: str,
-) -> tuple[int, dict[str, str], bytes]:
-    status, headers, body = await read_http_response_headers(
-        reader,
-        deadline,
-        max_body_bytes,
-        invalid_message,
-        too_large_message,
-    )
-    return status, headers, await body.read()
+    while chunk := await asyncio.wait_for(reader.read(min(65_536, max_body_bytes + 1 - len(body))), remaining(deadline)):
+        body.extend(chunk)
+        if len(body) > max_body_bytes:
+            raise RuntimeError(too_large_message)
+    return status, headers, bytes(body)
 
 
 async def wait_owned(awaitable, cancelled: asyncio.Event | None):
-    owned = asyncio.create_task(awaitable)
     if cancelled is None:
-        return await owned
+        return await awaitable
+    owned = asyncio.create_task(awaitable)
     cancellation = asyncio.create_task(cancelled.wait())
     try:
         done, _ = await asyncio.wait((owned, cancellation), return_when=asyncio.FIRST_COMPLETED)
         if owned in done:
             return await owned
-        owned.cancel()
-        await asyncio.gather(owned, return_exceptions=True)
         raise InterruptedError("Operation aborted")
     except asyncio.CancelledError:
-        owned.cancel()
-        await asyncio.gather(owned, return_exceptions=True)
         if cancelled.is_set():
             raise InterruptedError("Operation aborted") from None
         raise
     finally:
+        owned.cancel()
         cancellation.cancel()
-        await asyncio.gather(cancellation, return_exceptions=True)
+        await asyncio.gather(owned, cancellation, return_exceptions=True)
 
 
 async def close_writer(writer: asyncio.StreamWriter, deadline: float | None = None) -> None:

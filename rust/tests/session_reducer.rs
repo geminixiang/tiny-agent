@@ -3,7 +3,21 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tiny_agent_rust::session_reducer::reduce_session;
+use tiny_agent_rust::session_reducer::{CorruptionCode, reduce_session};
+
+#[test]
+fn rejects_positional_usage_in_a_transaction() {
+    let source =
+        include_str!("../../schemas/session/fixtures/compaction-property-order-equivalent.jsonl");
+    reduce_session(source.as_bytes()).unwrap();
+    let malformed = source.replacen(
+        r#""usage":{"cacheRead":3,"cacheWrite":0,"input":10,"output":2}"#,
+        r#""usage":[10,2,3,0]"#,
+        1,
+    );
+    let error = reduce_session(malformed.as_bytes()).unwrap_err();
+    assert_eq!(error.code, CorruptionCode::InvalidFact);
+}
 
 #[derive(Deserialize)]
 struct Manifest {

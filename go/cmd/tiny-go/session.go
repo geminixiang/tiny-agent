@@ -29,7 +29,6 @@ type SessionStore struct {
 	file        *os.File
 	data        []byte
 	state       sessionState
-	nextSeq     int
 	closed      bool
 	onCommitted func([]map[string]any)
 }
@@ -106,7 +105,7 @@ func createSessionStoreWithID(now time.Time, id string) (*SessionStore, error) {
 	sessionWriters.Lock()
 	sessionWriters.paths[path] = true
 	sessionWriters.Unlock()
-	return &SessionStore{ID: id, Path: path, file: file, data: encoded, state: state, nextSeq: 1}, nil
+	return &SessionStore{ID: id, Path: path, file: file, data: encoded, state: state}, nil
 }
 
 func openSessionStore(id string) (*SessionStore, error) {
@@ -191,7 +190,7 @@ func openSessionStore(id string) (*SessionStore, error) {
 		return nil, err
 	}
 	failed = false
-	return &SessionStore{ID: id, Path: realPath, file: file, data: data, state: state, nextSeq: nextSessionSeq(data)}, nil
+	return &SessionStore{ID: id, Path: realPath, file: file, data: data, state: state}, nil
 }
 
 func (s *SessionStore) NewID(now time.Time) string { return uuid7(now) }
@@ -209,62 +208,13 @@ func (s *SessionStore) State() sessionState {
 }
 
 func (s *SessionStore) LatestAssistantUsage() (Usage, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	facts := []map[string]any{}
-	for _, line := range bytes.Split(bytes.TrimSpace(s.data), []byte{'\n'})[1:] {
-		value, err := sessionDecode(line)
-		if err != nil {
-			continue
-		}
-		if transaction, ok := value.([]any); ok {
-			for _, raw := range transaction {
-				if fact, ok := raw.(map[string]any); ok {
-					facts = append(facts, fact)
-				}
-			}
-		} else if fact, ok := value.(map[string]any); ok {
-			facts = append(facts, fact)
-		}
+	usage := s.State().latestAssistantUsage
+	if usage == nil {
+		return Usage{}, false
 	}
-	byAttempt := map[string]Usage{}
-	for _, fact := range facts {
-		attempt, ok := fact["attemptId"].(string)
-		usage, usageOK := fact["usage"].(map[string]any)
-		if fact["kind"] != "usage" || !ok || !usageOK {
-			continue
-		}
-		number := func(key string) int {
-			switch value := usage[key].(type) {
-			case json.Number:
-				number, _ := value.Int64()
-				return int(number)
-			case float64:
-				return int(value)
-			}
-			return 0
-		}
-		byAttempt[attempt] = Usage{Input: number("input"), Output: number("output"), CacheRead: number("cacheRead"), CacheWrite: number("cacheWrite")}
-	}
-	for index := len(facts) - 1; index >= 0; index-- {
-		entry, ok := facts[index]["entry"].(map[string]any)
-		message, messageOK := entry["message"].(map[string]any)
-		attempt, attemptOK := entry["attemptId"].(string)
-		// A later compaction replaced that context, so its size no longer applies.
-		if facts[index]["kind"] == "entry" && ok && entry["type"] == "compaction" {
-			return Usage{}, false
-		}
-		if facts[index]["kind"] != "entry" || !ok || !messageOK || message["role"] != "assistant" || !attemptOK {
-			continue
-		}
-		usage, found := byAttempt[attempt]
-		return usage, found
-	}
-	return Usage{}, false
+	return *usage, true
 }
 
-// Commit appends one atomic JSONL transaction. Facts may contain references to
-// IDs allocated with NewID; missing top-level id/seq/timestamp fields are filled.
 func (s *SessionStore) Commit(facts []map[string]any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -282,7 +232,7 @@ func (s *SessionStore) Commit(facts []map[string]any) error {
 		if _, exists := cloned["id"]; !exists {
 			cloned["id"] = uuid7(now.Add(time.Duration(index) * time.Nanosecond))
 		}
-		cloned["seq"] = s.nextSeq + index
+		cloned["seq"] = s.state.nextSeq + index
 		if _, exists := cloned["timestamp"]; !exists {
 			cloned["timestamp"] = now.UnixMilli()
 		}
@@ -301,7 +251,7 @@ func (s *SessionStore) Commit(facts []map[string]any) error {
 	if _, err := s.file.Write(encoded); err != nil {
 		return err
 	}
-	s.data, s.state, s.nextSeq = candidate, state, s.nextSeq+len(facts)
+	s.data, s.state = candidate, state
 	notifyCommitted(s.onCommitted, transaction)
 	return nil
 }
@@ -312,24 +262,6 @@ func notifyCommitted(observer func([]map[string]any), facts []map[string]any) {
 	}
 	defer func() { _ = recover() }()
 	observer(facts)
-}
-
-func nextSessionSeq(data []byte) int {
-	committed := data[:bytes.LastIndexByte(data, '\n')+1]
-	lines := bytes.Split(committed[:len(committed)-1], []byte{'\n'})
-	count := 0
-	for _, line := range lines[1:] {
-		value, err := sessionDecode(line)
-		if err != nil {
-			continue
-		}
-		if transaction, ok := value.([]any); ok {
-			count += len(transaction)
-		} else {
-			count++
-		}
-	}
-	return count + 1
 }
 
 func (s *SessionStore) Close() error {

@@ -1,12 +1,9 @@
 import asyncio
 import json
-import os
-import threading
 import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
 
 from mcp_fixture import McpFixture
 from tiny_agent.http import read_http_response

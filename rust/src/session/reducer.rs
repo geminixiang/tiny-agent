@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
-use serde::Serialize;
+use serde::{
+    Deserialize, Serialize,
+    de::{self, MapAccess, SeqAccess, Visitor},
+};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -17,8 +20,8 @@ pub fn sha256_digest(bytes: &[u8]) -> String {
     format!("sha256:{}", sha256_hex(bytes))
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionUsage {
     pub input: u64,
     pub output: u64,
@@ -37,15 +40,15 @@ pub struct SessionHeader {
     pub environment_identity: String,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConfigurationTool {
     pub name: String,
     pub definition_digest: String,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConfigurationSnapshot {
     pub model: String,
     pub system_prompt_digest: String,
@@ -173,7 +176,7 @@ impl CorruptionCode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionCorruption {
     pub code: CorruptionCode,
     pub line: usize,
@@ -221,7 +224,6 @@ struct OperationInfo {
     latest_step_id: Option<String>,
 }
 
-#[derive(Debug, Clone)]
 struct InternalState {
     public: SessionState,
     next_seq: u64,
@@ -241,54 +243,38 @@ fn fail<T>(code: CorruptionCode, line: usize, seq: Option<u64>) -> Result<T> {
     Err(SessionCorruption { code, line, seq })
 }
 
-fn object(
-    value: &Value,
-    code: CorruptionCode,
-    line: usize,
-    seq: Option<u64>,
-) -> Result<JsonObject> {
-    value
-        .as_object()
-        .cloned()
-        .ok_or(SessionCorruption { code, line, seq })
+fn invalid_fact(line: usize, seq: u64) -> SessionCorruption {
+    SessionCorruption {
+        code: CorruptionCode::InvalidFact,
+        line,
+        seq: Some(seq),
+    }
 }
 
-fn exact(
-    value: &JsonObject,
-    keys: &[&str],
-    code: CorruptionCode,
-    line: usize,
-    seq: Option<u64>,
-) -> Result<()> {
+fn object(value: &Value, invalid: SessionCorruption) -> Result<JsonObject> {
+    value.as_object().cloned().ok_or(invalid)
+}
+
+fn exact(value: &JsonObject, keys: &[&str], invalid: SessionCorruption) -> Result<()> {
     if value.keys().any(|key| !keys.contains(&key.as_str())) {
-        return fail(code, line, seq);
+        return Err(invalid);
     }
     Ok(())
 }
 
-fn string(
-    value: Option<&Value>,
-    code: CorruptionCode,
-    line: usize,
-    seq: Option<u64>,
-) -> Result<String> {
-    match value.and_then(Value::as_str) {
-        Some(value) if !value.is_empty() => Ok(value.to_string()),
-        _ => fail(code, line, seq),
-    }
+fn string(value: Option<&Value>, invalid: SessionCorruption) -> Result<String> {
+    value
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .ok_or(invalid)
 }
 
-fn safe_integer(
-    value: Option<&Value>,
-    code: CorruptionCode,
-    line: usize,
-    seq: Option<u64>,
-    minimum: u64,
-) -> Result<u64> {
-    match value.and_then(Value::as_u64) {
-        Some(value) if value >= minimum && value <= 9_007_199_254_740_991 => Ok(value),
-        _ => fail(code, line, seq),
-    }
+fn safe_integer(value: Option<&Value>, invalid: SessionCorruption, minimum: u64) -> Result<u64> {
+    value
+        .and_then(Value::as_u64)
+        .filter(|n| (minimum..=9_007_199_254_740_991).contains(n))
+        .ok_or(invalid)
 }
 
 fn valid_uuid7(value: &str) -> bool {
@@ -304,17 +290,12 @@ fn valid_uuid7(value: &str) -> bool {
         })
 }
 
-fn id(
-    value: Option<&Value>,
-    code: CorruptionCode,
-    line: usize,
-    seq: Option<u64>,
-) -> Result<String> {
-    let value = string(value, code, line, seq)?;
-    if !valid_uuid7(&value) {
-        return fail(code, line, seq);
-    }
-    Ok(value)
+fn id(value: Option<&Value>, invalid: SessionCorruption) -> Result<String> {
+    value
+        .and_then(Value::as_str)
+        .filter(|s| valid_uuid7(s))
+        .map(str::to_owned)
+        .ok_or(invalid)
 }
 
 fn valid_digest(value: &str) -> bool {
@@ -326,103 +307,50 @@ fn valid_digest(value: &str) -> bool {
 }
 
 fn parse_message(value: &Value, line: usize, seq: u64) -> Result<Value> {
-    let message = object(value, CorruptionCode::InvalidFact, line, Some(seq))?;
+    let invalid = invalid_fact(line, seq);
+    let message = object(value, invalid)?;
     match message.get("role").and_then(Value::as_str) {
         Some("user") => {
-            exact(
-                &message,
-                &["role", "content"],
-                CorruptionCode::InvalidFact,
-                line,
-                Some(seq),
-            )?;
-            string(
-                message.get("content"),
-                CorruptionCode::InvalidFact,
-                line,
-                Some(seq),
-            )?;
+            exact(&message, &["role", "content"], invalid)?;
+            string(message.get("content"), invalid)?;
         }
         Some("tool") => {
-            exact(
-                &message,
-                &["role", "content", "tool_call_id"],
-                CorruptionCode::InvalidFact,
-                line,
-                Some(seq),
-            )?;
+            exact(&message, &["role", "content", "tool_call_id"], invalid)?;
             if !message.get("content").is_some_and(Value::is_string) {
-                return fail(CorruptionCode::InvalidFact, line, Some(seq));
+                return Err(invalid);
             }
-            string(
-                message.get("tool_call_id"),
-                CorruptionCode::InvalidFact,
-                line,
-                Some(seq),
-            )?;
+            string(message.get("tool_call_id"), invalid)?;
         }
         Some("assistant") => {
-            exact(
-                &message,
-                &["role", "content", "tool_calls"],
-                CorruptionCode::InvalidFact,
-                line,
-                Some(seq),
-            )?;
+            exact(&message, &["role", "content", "tool_calls"], invalid)?;
             if !matches!(message.get("content"), Some(Value::String(_) | Value::Null)) {
-                return fail(CorruptionCode::InvalidFact, line, Some(seq));
+                return Err(invalid);
             }
             if let Some(calls) = message.get("tool_calls") {
-                let calls = calls.as_array().filter(|calls| !calls.is_empty()).ok_or(
-                    SessionCorruption {
-                        code: CorruptionCode::InvalidFact,
-                        line,
-                        seq: Some(seq),
-                    },
-                )?;
+                let calls = calls
+                    .as_array()
+                    .filter(|calls| !calls.is_empty())
+                    .ok_or(invalid)?;
                 let mut ids = HashSet::new();
                 for raw in calls {
-                    let call = object(raw, CorruptionCode::InvalidFact, line, Some(seq))?;
-                    exact(
-                        &call,
-                        &["id", "type", "function"],
-                        CorruptionCode::InvalidFact,
-                        line,
-                        Some(seq),
-                    )?;
-                    let call_id =
-                        string(call.get("id"), CorruptionCode::InvalidFact, line, Some(seq))?;
+                    let call = object(raw, invalid)?;
+                    exact(&call, &["id", "type", "function"], invalid)?;
+                    let call_id = string(call.get("id"), invalid)?;
                     if !ids.insert(call_id)
                         || call.get("type") != Some(&Value::String("function".into()))
                     {
                         return fail(CorruptionCode::InvalidTranscript, line, Some(seq));
                     }
-                    let function = object(
-                        call.get("function").unwrap_or(&Value::Null),
-                        CorruptionCode::InvalidFact,
-                        line,
-                        Some(seq),
-                    )?;
-                    exact(
-                        &function,
-                        &["name", "arguments"],
-                        CorruptionCode::InvalidFact,
-                        line,
-                        Some(seq),
-                    )?;
-                    string(
-                        function.get("name"),
-                        CorruptionCode::InvalidFact,
-                        line,
-                        Some(seq),
-                    )?;
+                    let function = object(call.get("function").unwrap_or(&Value::Null), invalid)?;
+                    exact(&function, &["name", "arguments"], invalid)?;
+                    string(function.get("name"), invalid)?;
                     if !function.get("arguments").is_some_and(Value::is_string) {
-                        return fail(CorruptionCode::InvalidFact, line, Some(seq));
+                        return Err(invalid);
                     }
                 }
             }
         }
-        _ => return fail(CorruptionCode::InvalidFact, line, Some(seq)),
+        _ => return Err(invalid),
     }
     Ok(Value::Object(message))
 }
@@ -434,7 +362,8 @@ fn reserve(
     seq: u64,
     kind: &str,
 ) -> Result<String> {
-    let key = id(value, CorruptionCode::InvalidFact, line, Some(seq))?;
+    let invalid = invalid_fact(line, seq);
+    let key = id(value, invalid)?;
     if state.ids.contains(&key) || state.reserved_ids.contains_key(&key) {
         return fail(CorruptionCode::DuplicateId, line, Some(seq));
     }
@@ -442,155 +371,37 @@ fn reserve(
     Ok(key)
 }
 
-fn canonical_string(value: &str) -> Result<String> {
-    serde_json::to_string(value).map_err(|_| SessionCorruption {
-        code: CorruptionCode::InvalidFact,
-        line: 0,
-        seq: None,
-    })
+pub(super) fn digest(value: &Value) -> String {
+    sha256_digest(value.to_string().as_bytes())
 }
 
-fn canonical_configuration(value: &Value) -> Result<String> {
-    match value {
-        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(value.to_string()),
-        Value::String(value) => canonical_string(value),
-        Value::Array(values) => Ok(format!(
-            "[{}]",
-            values
-                .iter()
-                .map(canonical_configuration)
-                .collect::<Result<Vec<_>>>()?
-                .join(",")
-        )),
-        Value::Object(values) => {
-            let mut keys = values.keys().collect::<Vec<_>>();
-            keys.sort();
-            Ok(format!(
-                "{{{}}}",
-                keys.into_iter()
-                    .map(|key| Ok(format!(
-                        "{}:{}",
-                        canonical_string(key)?,
-                        canonical_configuration(&values[key])?
-                    )))
-                    .collect::<Result<Vec<_>>>()?
-                    .join(",")
-            ))
-        }
-    }
-}
-
-fn configuration(value: &Value, line: usize, seq: u64) -> Result<ConfigurationSnapshot> {
-    let snapshot = object(value, CorruptionCode::InvalidFact, line, Some(seq))?;
-    exact(
-        &snapshot,
-        &[
-            "model",
-            "systemPromptDigest",
-            "tools",
-            "adapterIdentity",
-            "routingIdentity",
-            "outputOptionsDigest",
-        ],
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
-    let model = string(
-        snapshot.get("model"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
-    let system_prompt_digest = string(
-        snapshot.get("systemPromptDigest"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
-    if !valid_digest(&system_prompt_digest) {
-        return fail(CorruptionCode::InvalidFact, line, Some(seq));
-    }
-    let adapter_identity = string(
-        snapshot.get("adapterIdentity"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
-    let routing_identity = string(
-        snapshot.get("routingIdentity"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
-    let output_options_digest = string(
-        snapshot.get("outputOptionsDigest"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
-    if !valid_digest(&output_options_digest) {
-        return fail(CorruptionCode::InvalidFact, line, Some(seq));
-    }
-    let raw_tools = snapshot
+fn configuration(value: &Value, invalid: SessionCorruption) -> Result<ConfigurationSnapshot> {
+    let tools = value
         .get("tools")
         .and_then(Value::as_array)
-        .ok_or(SessionCorruption {
-            code: CorruptionCode::InvalidFact,
-            line,
-            seq: Some(seq),
-        })?;
-    let mut names = HashSet::new();
-    let mut tools = Vec::new();
-    for raw in raw_tools {
-        let tool = object(raw, CorruptionCode::InvalidFact, line, Some(seq))?;
-        exact(
-            &tool,
-            &["name", "definitionDigest"],
-            CorruptionCode::InvalidFact,
-            line,
-            Some(seq),
-        )?;
-        let name = string(
-            tool.get("name"),
-            CorruptionCode::InvalidFact,
-            line,
-            Some(seq),
-        )?;
-        if !names.insert(name.clone()) {
-            return fail(CorruptionCode::InvalidFact, line, Some(seq));
-        }
-        let definition_digest = string(
-            tool.get("definitionDigest"),
-            CorruptionCode::InvalidFact,
-            line,
-            Some(seq),
-        )?;
-        if !valid_digest(&definition_digest) {
-            return fail(CorruptionCode::InvalidFact, line, Some(seq));
-        }
-        tools.push(ConfigurationTool {
-            name,
-            definition_digest,
-        });
+        .ok_or(invalid)?;
+    if !tools.iter().all(Value::is_object) {
+        return Err(invalid);
     }
-    Ok(ConfigurationSnapshot {
-        model,
-        system_prompt_digest,
-        tools,
-        adapter_identity,
-        routing_identity,
-        output_options_digest,
-    })
-}
-
-fn configuration_digest(snapshot: &ConfigurationSnapshot) -> Result<String> {
-    let value = serde_json::to_value(snapshot).map_err(|_| SessionCorruption {
-        code: CorruptionCode::InvalidFact,
-        line: 0,
-        seq: None,
-    })?;
-    Ok(sha256_digest(canonical_configuration(&value)?.as_bytes()))
+    let snapshot = ConfigurationSnapshot::deserialize(value).map_err(|_| invalid)?;
+    if snapshot.model.is_empty()
+        || snapshot.adapter_identity.is_empty()
+        || snapshot.routing_identity.is_empty()
+        || !valid_digest(&snapshot.system_prompt_digest)
+        || !valid_digest(&snapshot.output_options_digest)
+    {
+        return Err(invalid);
+    }
+    let mut names = HashSet::new();
+    for tool in &snapshot.tools {
+        if tool.name.is_empty()
+            || !names.insert(&tool.name)
+            || !valid_digest(&tool.definition_digest)
+        {
+            return Err(invalid);
+        }
+    }
+    Ok(snapshot)
 }
 
 fn operation(
@@ -599,7 +410,8 @@ fn operation(
     line: usize,
     seq: u64,
 ) -> Result<(String, OperationInfo)> {
-    let key = id(operation_id, CorruptionCode::InvalidFact, line, Some(seq))?;
+    let invalid = invalid_fact(line, seq);
+    let key = id(operation_id, invalid)?;
     let found = state
         .operations
         .get(&key)
@@ -630,37 +442,22 @@ fn operation_id(operation: &OperationState) -> Option<&str> {
     }
 }
 
-const SYNTHETIC_CONTENT: [(&str, &str); 5] = [
-    (
-        "invalidArguments",
-        "Error: Tool arguments were invalid; the tool was not executed.",
-    ),
-    (
-        "unknownTool",
-        "Error: Unknown tool; the tool was not executed.",
-    ),
-    (
-        "truncated",
-        "Error: Tool call arguments were truncated by the model token limit; the tool was not executed.",
-    ),
-    ("aborted", "Operation aborted before execution."),
-    (
-        "interrupted",
-        "Operation interrupted after execution status became unknown; the tool was not replayed.",
-    ),
-];
+pub const SYNTHETIC_INVALID_ARGUMENTS: &str =
+    "Error: Tool arguments were invalid; the tool was not executed.";
+pub const SYNTHETIC_UNKNOWN_TOOL: &str = "Error: Unknown tool; the tool was not executed.";
+pub const SYNTHETIC_TRUNCATED: &str = "Error: Tool call arguments were truncated by the model token limit; the tool was not executed.";
+pub const SYNTHETIC_ABORTED: &str = "Operation aborted before execution.";
+pub const SYNTHETIC_INTERRUPTED: &str =
+    "Operation interrupted after execution status became unknown; the tool was not replayed.";
 
-fn synthetic_content(reason: &str) -> Option<&'static str> {
-    SYNTHETIC_CONTENT
-        .iter()
-        .find(|(name, _)| *name == reason)
-        .map(|(_, content)| *content)
-}
-
-fn canonical_value(value: &Value) -> Result<String> {
-    match value {
-        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(value.to_string()),
-        _ => canonical_configuration(value),
+pub(crate) fn synthetic_content(reason: &str) -> Option<&'static str> {
+    match reason {
+        "invalidArguments" => Some(SYNTHETIC_INVALID_ARGUMENTS),
+        "unknownTool" => Some(SYNTHETIC_UNKNOWN_TOOL),
+        "truncated" => Some(SYNTHETIC_TRUNCATED),
+        "aborted" => Some(SYNTHETIC_ABORTED),
+        "interrupted" => Some(SYNTHETIC_INTERRUPTED),
+        _ => None,
     }
 }
 
@@ -676,9 +473,7 @@ fn source_digest(state: &InternalState, input_id: &str) -> Result<String> {
             break;
         }
     }
-    Ok(sha256_digest(
-        canonical_value(&Value::Array(source))?.as_bytes(),
-    ))
+    Ok(digest(&Value::Array(source)))
 }
 
 fn validate_synthetic_content(reason: &str, content: &str, line: usize, seq: u64) -> Result<()> {
@@ -695,23 +490,13 @@ fn apply_entry(
     seq: u64,
     fact_id: &str,
 ) -> Result<()> {
-    exact(
-        fact,
-        &["kind", "seq", "id", "timestamp", "entry"],
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
-    let entry = object(
-        fact.get("entry").unwrap_or(&Value::Null),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
+    let invalid = invalid_fact(line, seq);
+    exact(fact, &["kind", "seq", "id", "timestamp", "entry"], invalid)?;
+    let entry = object(fact.get("entry").unwrap_or(&Value::Null), invalid)?;
     match entry.get("type").and_then(Value::as_str) {
         Some("message") => apply_message_entry(state, entry, line, seq, fact_id),
         Some("compaction") => apply_compaction_entry(state, entry, line, seq, fact_id),
-        _ => fail(CorruptionCode::InvalidFact, line, Some(seq)),
+        _ => Err(invalid),
     }
 }
 
@@ -722,6 +507,7 @@ fn apply_message_entry(
     seq: u64,
     fact_id: &str,
 ) -> Result<()> {
+    let invalid = invalid_fact(line, seq);
     let message = parse_message(entry.get("message").unwrap_or(&Value::Null), line, seq)?;
     let role = message
         .get("role")
@@ -737,13 +523,7 @@ fn apply_message_entry(
         if state.reserved_ids.contains_key(fact_id) {
             return fail(CorruptionCode::DuplicateId, line, Some(seq));
         }
-        exact(
-            &entry,
-            &["type", "message"],
-            CorruptionCode::InvalidFact,
-            line,
-            Some(seq),
-        )?;
+        exact(&entry, &["type", "message"], invalid)?;
     } else if role == "assistant" {
         if state.reserved_ids.contains_key(fact_id) {
             return fail(CorruptionCode::DuplicateId, line, Some(seq));
@@ -751,30 +531,13 @@ fn apply_message_entry(
         exact(
             &entry,
             &["type", "stepId", "attemptId", "stopReason", "message"],
-            CorruptionCode::InvalidFact,
-            line,
-            Some(seq),
+            invalid,
         )?;
-        let step_id = id(
-            entry.get("stepId"),
-            CorruptionCode::InvalidFact,
-            line,
-            Some(seq),
-        )?;
-        let attempt_id = id(
-            entry.get("attemptId"),
-            CorruptionCode::InvalidFact,
-            line,
-            Some(seq),
-        )?;
-        let stop = string(
-            entry.get("stopReason"),
-            CorruptionCode::InvalidFact,
-            line,
-            Some(seq),
-        )?;
+        let step_id = id(entry.get("stepId"), invalid)?;
+        let attempt_id = id(entry.get("attemptId"), invalid)?;
+        let stop = string(entry.get("stopReason"), invalid)?;
         if !matches!(stop.as_str(), "stop" | "toolUse" | "length") {
-            return fail(CorruptionCode::InvalidFact, line, Some(seq));
+            return Err(invalid);
         }
         let has_calls = message
             .get("tool_calls")
@@ -844,60 +607,23 @@ fn apply_message_entry(
                 "result",
             ]
         };
-        exact(&entry, keys, CorruptionCode::InvalidFact, line, Some(seq))?;
-        let step_id = id(
-            entry.get("stepId"),
-            CorruptionCode::InvalidFact,
-            line,
-            Some(seq),
-        )?;
-        let tool_name = string(
-            entry.get("toolName"),
-            CorruptionCode::InvalidFact,
-            line,
-            Some(seq),
-        )?;
-        let result = object(
-            entry.get("result").unwrap_or(&Value::Null),
-            CorruptionCode::InvalidFact,
-            line,
-            Some(seq),
-        )?;
-        exact(
-            &result,
-            &["type", "reason"],
-            CorruptionCode::InvalidFact,
-            line,
-            Some(seq),
-        )?;
+        exact(&entry, keys, invalid)?;
+        let step_id = id(entry.get("stepId"), invalid)?;
+        let tool_name = string(entry.get("toolName"), invalid)?;
+        let result = object(entry.get("result").unwrap_or(&Value::Null), invalid)?;
+        exact(&result, &["type", "reason"], invalid)?;
         if pre_execution {
-            let reason = string(
-                result.get("reason"),
-                CorruptionCode::InvalidFact,
-                line,
-                Some(seq),
-            )?;
+            let reason = string(result.get("reason"), invalid)?;
             if result.get("type").and_then(Value::as_str) != Some("synthetic")
                 || !matches!(
                     reason.as_str(),
                     "invalidArguments" | "unknownTool" | "truncated" | "aborted"
                 )
             {
-                return fail(CorruptionCode::InvalidFact, line, Some(seq));
+                return Err(invalid);
             }
-            let assistant_id = id(
-                entry.get("assistantEntryId"),
-                CorruptionCode::InvalidFact,
-                line,
-                Some(seq),
-            )?;
-            let tool_index = safe_integer(
-                entry.get("toolIndex"),
-                CorruptionCode::InvalidFact,
-                line,
-                Some(seq),
-                0,
-            )?;
+            let assistant_id = id(entry.get("assistantEntryId"), invalid)?;
+            let tool_index = safe_integer(entry.get("toolIndex"), invalid, 0)?;
             let assistant_info = state.entries.get(&assistant_id).ok_or(SessionCorruption {
                 code: CorruptionCode::InvalidReference,
                 line,
@@ -943,11 +669,11 @@ fn apply_message_entry(
             }
             let result_type = result.get("type").and_then(Value::as_str);
             if !matches!(result_type, Some("success" | "error" | "synthetic")) {
-                return fail(CorruptionCode::InvalidFact, line, Some(seq));
+                return Err(invalid);
             }
             if result_type == Some("synthetic") {
                 if result.get("reason").and_then(Value::as_str) != Some("interrupted") {
-                    return fail(CorruptionCode::InvalidFact, line, Some(seq));
+                    return Err(invalid);
                 }
                 validate_synthetic_content(
                     "interrupted",
@@ -959,14 +685,9 @@ fn apply_message_entry(
                     seq,
                 )?;
             } else if result.contains_key("reason") {
-                return fail(CorruptionCode::InvalidFact, line, Some(seq));
+                return Err(invalid);
             }
-            let started_id = id(
-                entry.get("toolStartedId"),
-                CorruptionCode::InvalidFact,
-                line,
-                Some(seq),
-            )?;
+            let started_id = id(entry.get("toolStartedId"), invalid)?;
             let call_id = message
                 .get("tool_call_id")
                 .and_then(Value::as_str)
@@ -1013,6 +734,7 @@ fn apply_compaction_entry(
     seq: u64,
     fact_id: &str,
 ) -> Result<()> {
+    let invalid = invalid_fact(line, seq);
     if state.reserved_ids.get(fact_id).map(String::as_str) != Some("compactionResult") {
         return fail(CorruptionCode::InvalidReference, line, Some(seq));
     }
@@ -1025,9 +747,7 @@ fn apply_compaction_entry(
             "compactedThroughEntryId",
             "retainedTail",
         ],
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
+        invalid,
     )?;
     let (key, found) = operation(state, entry.get("operationId"), line, seq)?;
     if found.kind != "compaction"
@@ -1035,20 +755,11 @@ fn apply_compaction_entry(
     {
         return fail(CorruptionCode::InvalidTransition, line, Some(seq));
     }
-    let through = id(
-        entry.get("compactedThroughEntryId"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
+    let through = id(entry.get("compactedThroughEntryId"), invalid)?;
     let summary = entry
         .get("summary")
         .and_then(Value::as_str)
-        .ok_or(SessionCorruption {
-            code: CorruptionCode::InvalidFact,
-            line,
-            seq: Some(seq),
-        })?;
+        .ok_or(invalid)?;
     let input_id = match &state.public.operation {
         OperationState::Compaction {
             input_through_entry_id,
@@ -1086,34 +797,18 @@ fn apply_compaction_entry(
         })
         .cloned()
         .collect::<Vec<_>>();
-    let retained =
-        entry
-            .get("retainedTail")
-            .and_then(Value::as_array)
-            .ok_or(SessionCorruption {
-                code: CorruptionCode::InvalidFact,
-                line,
-                seq: Some(seq),
-            })?;
+    let retained = entry
+        .get("retainedTail")
+        .and_then(Value::as_array)
+        .ok_or(invalid)?;
     if retained.len() != expected.len() {
         return fail(CorruptionCode::InvalidReference, line, Some(seq));
     }
     let mut messages = Vec::new();
     for (index, raw) in retained.iter().enumerate() {
-        let item = object(raw, CorruptionCode::InvalidFact, line, Some(seq))?;
-        exact(
-            &item,
-            &["sourceEntryId", "message"],
-            CorruptionCode::InvalidFact,
-            line,
-            Some(seq),
-        )?;
-        let source_id = id(
-            item.get("sourceEntryId"),
-            CorruptionCode::InvalidFact,
-            line,
-            Some(seq),
-        )?;
+        let item = object(raw, invalid)?;
+        exact(&item, &["sourceEntryId", "message"], invalid)?;
+        let source_id = id(item.get("sourceEntryId"), invalid)?;
         let message = parse_message(item.get("message").unwrap_or(&Value::Null), line, seq)?;
         let source = state.entries.get(&source_id).map(|info| &info.entry);
         if source_id != expected[index]
@@ -1172,19 +867,9 @@ fn apply_record(
     seq: u64,
     fact_id: &str,
 ) -> Result<()> {
-    exact(
-        fact,
-        &["kind", "seq", "id", "timestamp", "record"],
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
-    let record = object(
-        fact.get("record").unwrap_or(&Value::Null),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
+    let invalid = invalid_fact(line, seq);
+    exact(fact, &["kind", "seq", "id", "timestamp", "record"], invalid)?;
+    let record = object(fact.get("record").unwrap_or(&Value::Null), invalid)?;
     match record.get("type").and_then(Value::as_str) {
         Some("runStarted") => apply_run_started(state, &record, line, seq),
         Some("compactionStarted") => apply_compaction_started(state, &record, line, seq),
@@ -1193,7 +878,7 @@ fn apply_record(
         Some("toolStarted") => apply_tool_started(state, &record, line, seq, fact_id),
         Some("abortRequested") => apply_abort_requested(state, &record, line, seq),
         Some("operationFinished") => apply_operation_finished(state, &record, line, seq),
-        _ => fail(CorruptionCode::InvalidFact, line, Some(seq)),
+        _ => Err(invalid),
     }
 }
 
@@ -1203,12 +888,11 @@ fn apply_run_started(
     line: usize,
     seq: u64,
 ) -> Result<()> {
+    let invalid = invalid_fact(line, seq);
     exact(
         record,
         &["type", "operationId", "operationKind", "inputEntryId"],
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
+        invalid,
     )?;
     if record.get("operationKind").and_then(Value::as_str) != Some("run")
         || !matches!(state.public.operation, OperationState::Idle)
@@ -1216,12 +900,7 @@ fn apply_run_started(
         return fail(CorruptionCode::InvalidTransition, line, Some(seq));
     }
     let operation_id = reserve(state, record.get("operationId"), line, seq, "identity")?;
-    let input_entry_id = id(
-        record.get("inputEntryId"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
+    let input_entry_id = id(record.get("inputEntryId"), invalid)?;
     let input = state.entries.get(&input_entry_id).map(|info| &info.entry);
     if input
         .and_then(|entry| entry.get("type"))
@@ -1260,6 +939,7 @@ fn apply_compaction_started(
     line: usize,
     seq: u64,
 ) -> Result<()> {
+    let invalid = invalid_fact(line, seq);
     exact(
         record,
         &[
@@ -1272,9 +952,7 @@ fn apply_compaction_started(
             "retainedEntryIds",
             "sourceDigest",
         ],
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
+        invalid,
     )?;
     if record.get("operationKind").and_then(Value::as_str) != Some("compaction")
         || !matches!(state.public.operation, OperationState::Idle)
@@ -1282,12 +960,7 @@ fn apply_compaction_started(
         return fail(CorruptionCode::InvalidTransition, line, Some(seq));
     }
     let operation_id = reserve(state, record.get("operationId"), line, seq, "identity")?;
-    let input_id = id(
-        record.get("inputThroughEntryId"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
+    let input_id = id(record.get("inputThroughEntryId"), invalid)?;
     let result_id = reserve(
         state,
         record.get("resultEntryId"),
@@ -1298,12 +971,7 @@ fn apply_compaction_started(
     if !state.entries.contains_key(&input_id) {
         return fail(CorruptionCode::InvalidReference, line, Some(seq));
     }
-    let source_digest_value = string(
-        record.get("sourceDigest"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
+    let source_digest_value = string(record.get("sourceDigest"), invalid)?;
     if !valid_digest(&source_digest_value)
         || source_digest(state, &input_id).ok().as_deref() != Some(&source_digest_value)
     {
@@ -1334,6 +1002,7 @@ fn apply_step_attempt(
     line: usize,
     seq: u64,
 ) -> Result<()> {
+    let invalid = invalid_fact(line, seq);
     exact(
         record,
         &[
@@ -1347,66 +1016,36 @@ fn apply_step_attempt(
             "configurationSnapshot",
             "configurationDigest",
         ],
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
+        invalid,
     )?;
     let (key, found) = operation(state, record.get("operationId"), line, seq)?;
-    let attempt = safe_integer(
-        record.get("attempt"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-        1,
-    )?;
+    let attempt = safe_integer(record.get("attempt"), invalid, 1)?;
     let step_id = if attempt == 1 {
         reserve(state, record.get("stepId"), line, seq, "identity")?
     } else {
-        id(
-            record.get("stepId"),
-            CorruptionCode::InvalidFact,
-            line,
-            Some(seq),
-        )?
+        id(record.get("stepId"), invalid)?
     };
     let attempt_id = reserve(state, record.get("attemptId"), line, seq, "identity")?;
-    let step_kind = string(
-        record.get("stepKind"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
+    let step_kind = string(record.get("stepKind"), invalid)?;
     if attempt > 2 || !matches!(step_kind.as_str(), "assistant" | "compaction") {
-        return fail(CorruptionCode::InvalidFact, line, Some(seq));
+        return Err(invalid);
     }
     if step_kind != found.kind.replace("run", "assistant") {
         return fail(CorruptionCode::InvalidTransition, line, Some(seq));
     }
-    let context_id = id(
-        record.get("contextThroughEntryId"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
+    let context_id = id(record.get("contextThroughEntryId"), invalid)?;
     if !state.entries.contains_key(&context_id) {
         return fail(CorruptionCode::InvalidReference, line, Some(seq));
     }
     if attempt == 1 && state.active_context_through_entry_id.as_deref() != Some(&context_id) {
         return fail(CorruptionCode::InvalidTransition, line, Some(seq));
     }
-    let snapshot = configuration(
-        record.get("configurationSnapshot").unwrap_or(&Value::Null),
-        line,
-        seq,
-    )?;
-    let digest = string(
-        record.get("configurationDigest"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
-    if !valid_digest(&digest) || configuration_digest(&snapshot).ok().as_deref() != Some(&digest) {
-        return fail(CorruptionCode::InvalidFact, line, Some(seq));
+    let raw = record.get("configurationSnapshot").ok_or(invalid)?;
+    let snapshot = configuration(raw, invalid)?;
+    let expected_digest = digest(raw);
+    let digest = string(record.get("configurationDigest"), invalid)?;
+    if digest != expected_digest {
+        return Err(invalid);
     }
     let prior = state.steps.get(&step_id).cloned().unwrap_or_default();
     let active_step = match &state.public.operation {
@@ -1493,20 +1132,14 @@ fn apply_step_failed(
     line: usize,
     seq: u64,
 ) -> Result<()> {
+    let invalid = invalid_fact(line, seq);
     exact(
         record,
         &["type", "operationId", "stepId", "attemptId", "error"],
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
+        invalid,
     )?;
     let (key, _) = operation(state, record.get("operationId"), line, seq)?;
-    let attempt_id = id(
-        record.get("attemptId"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
+    let attempt_id = id(record.get("attemptId"), invalid)?;
     validate_error(record.get("error"), line, seq)?;
     let attempt = state
         .attempts
@@ -1547,6 +1180,7 @@ fn apply_tool_started(
     seq: u64,
     fact_id: &str,
 ) -> Result<()> {
+    let invalid = invalid_fact(line, seq);
     exact(
         record,
         &[
@@ -1563,9 +1197,7 @@ fn apply_tool_started(
             "environmentIdentity",
             "resultEntryId",
         ],
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
+        invalid,
     )?;
     let (key, found) = operation(state, record.get("operationId"), line, seq)?;
     if found.kind != "run"
@@ -1573,12 +1205,7 @@ fn apply_tool_started(
     {
         return fail(CorruptionCode::InvalidTransition, line, Some(seq));
     }
-    let assistant_id = id(
-        record.get("assistantEntryId"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
+    let assistant_id = id(record.get("assistantEntryId"), invalid)?;
     let assistant_info = state
         .entries
         .get(&assistant_id)
@@ -1598,30 +1225,14 @@ fn apply_tool_started(
     {
         return fail(CorruptionCode::InvalidReference, line, Some(seq));
     }
-    let tool_index = safe_integer(
-        record.get("toolIndex"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-        0,
-    )?;
+    let tool_index = safe_integer(record.get("toolIndex"), invalid, 0)?;
     let message = parse_message(assistant_info.entry.get("message").unwrap(), line, seq)?;
     let call = message
         .get("tool_calls")
         .and_then(Value::as_array)
         .and_then(|calls| calls.get(tool_index as usize));
-    let call_id = string(
-        record.get("toolCallId"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
-    let tool_name = string(
-        record.get("toolName"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
+    let call_id = string(record.get("toolCallId"), invalid)?;
+    let tool_name = string(record.get("toolName"), invalid)?;
     if call.and_then(|call| call.get("id")).and_then(Value::as_str) != Some(&call_id)
         || call
             .and_then(|call| call.pointer("/function/name"))
@@ -1635,26 +1246,11 @@ fn apply_tool_started(
     if !state.tool_pairs.insert(pair) {
         return fail(CorruptionCode::InvalidTransition, line, Some(seq));
     }
-    let arguments = object(
-        record.get("arguments").unwrap_or(&Value::Null),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
-    let replay = string(
-        record.get("replay"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
-    let replay_key = string(
-        record.get("replayKey"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
+    let arguments = object(record.get("arguments").unwrap_or(&Value::Null), invalid)?;
+    let replay = string(record.get("replay"), invalid)?;
+    let replay_key = string(record.get("replayKey"), invalid)?;
     if !matches!(replay.as_str(), "safe" | "never") {
-        return fail(CorruptionCode::InvalidFact, line, Some(seq));
+        return Err(invalid);
     }
     let declaration = assistant_info
         .attempt_id
@@ -1682,12 +1278,7 @@ fn apply_tool_started(
         arguments,
         replay,
         replay_key,
-        environment_identity: string(
-            record.get("environmentIdentity"),
-            CorruptionCode::InvalidFact,
-            line,
-            Some(seq),
-        )?,
+        environment_identity: string(record.get("environmentIdentity"), invalid)?,
         result_entry_id,
         status: "pending".into(),
     };
@@ -1704,6 +1295,7 @@ fn apply_abort_requested(
     line: usize,
     seq: u64,
 ) -> Result<()> {
+    let invalid = invalid_fact(line, seq);
     exact(
         record,
         &[
@@ -1714,17 +1306,10 @@ fn apply_abort_requested(
             "toolCallId",
             "reason",
         ],
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
+        invalid,
     )?;
     let (key, found) = operation(state, record.get("operationId"), line, seq)?;
-    let phase = string(
-        record.get("phase"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
+    let phase = string(record.get("phase"), invalid)?;
     if record.get("operationKind").and_then(Value::as_str) != Some(&found.kind)
         || record.get("reason").and_then(Value::as_str) != Some("escape")
         || !matches!(phase.as_str(), "model" | "tool" | "compact")
@@ -1755,6 +1340,7 @@ fn apply_operation_finished(
     line: usize,
     seq: u64,
 ) -> Result<()> {
+    let invalid = invalid_fact(line, seq);
     exact(
         record,
         &[
@@ -1766,17 +1352,10 @@ fn apply_operation_finished(
             "finalEntryId",
             "error",
         ],
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
+        invalid,
     )?;
     let (key, found) = operation(state, record.get("operationId"), line, seq)?;
-    let outcome = string(
-        record.get("outcome"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
+    let outcome = string(record.get("outcome"), invalid)?;
     if record.get("operationKind").and_then(Value::as_str) != Some(&found.kind)
         || !matches!(outcome.as_str(), "completed" | "aborted" | "failed")
         || operation_id(&state.public.operation) != Some(&key)
@@ -1803,12 +1382,12 @@ fn apply_operation_finished(
             return fail(CorruptionCode::InvalidTransition, line, Some(seq));
         }
     } else if record.contains_key("finalEntryId") {
-        return fail(CorruptionCode::InvalidFact, line, Some(seq));
+        return Err(invalid);
     }
     if outcome == "failed" {
         validate_error(record.get("error"), line, seq)?;
     } else if record.contains_key("error") {
-        return fail(CorruptionCode::InvalidFact, line, Some(seq));
+        return Err(invalid);
     }
     state.operations.get_mut(&key).unwrap().finished = true;
     state.public.operation = OperationState::Idle;
@@ -1823,12 +1402,8 @@ fn validate_completed_operation(
     key: &str,
     found: &OperationInfo,
 ) -> Result<()> {
-    let final_id = id(
-        record.get("finalEntryId"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
+    let invalid = invalid_fact(line, seq);
+    let final_id = id(record.get("finalEntryId"), invalid)?;
     let info = state.entries.get(&final_id).ok_or(SessionCorruption {
         code: CorruptionCode::InvalidReference,
         line,
@@ -1876,35 +1451,16 @@ fn validate_completed_operation(
 }
 
 fn validate_error(value: Option<&Value>, line: usize, seq: u64) -> Result<()> {
-    let error = object(
-        value.unwrap_or(&Value::Null),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
-    exact(
-        &error,
-        &["code", "message"],
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
-    string(
-        error.get("code"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
-    string(
-        error.get("message"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
+    let invalid = invalid_fact(line, seq);
+    let error = object(value.unwrap_or(&Value::Null), invalid)?;
+    exact(&error, &["code", "message"], invalid)?;
+    string(error.get("code"), invalid)?;
+    string(error.get("message"), invalid)?;
     Ok(())
 }
 
 fn apply_usage(state: &mut InternalState, fact: &JsonObject, line: usize, seq: u64) -> Result<()> {
+    let invalid = invalid_fact(line, seq);
     exact(
         fact,
         &[
@@ -1917,31 +1473,19 @@ fn apply_usage(state: &mut InternalState, fact: &JsonObject, line: usize, seq: u
             "toolStartedId",
             "usage",
         ],
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
+        invalid,
     )?;
-    let operation_id = id(
-        fact.get("operationId"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
+    let operation_id = id(fact.get("operationId"), invalid)?;
     if !state.operations.contains_key(&operation_id) {
         return fail(CorruptionCode::InvalidReference, line, Some(seq));
     }
     let has_attempt = fact.contains_key("attemptId");
     let has_tool = fact.contains_key("toolStartedId");
     if has_attempt == has_tool {
-        return fail(CorruptionCode::InvalidFact, line, Some(seq));
+        return Err(invalid);
     }
     if has_attempt {
-        let attempt_id = id(
-            fact.get("attemptId"),
-            CorruptionCode::InvalidFact,
-            line,
-            Some(seq),
-        )?;
+        let attempt_id = id(fact.get("attemptId"), invalid)?;
         if state
             .attempts
             .get(&attempt_id)
@@ -1950,12 +1494,7 @@ fn apply_usage(state: &mut InternalState, fact: &JsonObject, line: usize, seq: u
             return fail(CorruptionCode::InvalidReference, line, Some(seq));
         }
     } else {
-        let tool_id = id(
-            fact.get("toolStartedId"),
-            CorruptionCode::InvalidFact,
-            line,
-            Some(seq),
-        )?;
+        let tool_id = id(fact.get("toolStartedId"), invalid)?;
         if state
             .tools
             .get(&tool_id)
@@ -1964,60 +1503,40 @@ fn apply_usage(state: &mut InternalState, fact: &JsonObject, line: usize, seq: u
             return fail(CorruptionCode::InvalidReference, line, Some(seq));
         }
     }
-    let usage = object(
-        fact.get("usage").unwrap_or(&Value::Null),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
-    exact(
-        &usage,
-        &["input", "output", "cacheRead", "cacheWrite"],
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-    )?;
-    for key in ["input", "output", "cacheRead", "cacheWrite"] {
-        let amount = safe_integer(
-            usage.get(key),
-            CorruptionCode::InvalidFact,
-            line,
-            Some(seq),
-            0,
-        )?;
-        let total = match key {
-            "input" => &mut state.public.usage.input,
-            "output" => &mut state.public.usage.output,
-            "cacheRead" => &mut state.public.usage.cache_read,
-            "cacheWrite" => &mut state.public.usage.cache_write,
-            _ => unreachable!(),
-        };
-        *total = total
+    let raw = fact.get("usage").filter(|v| v.is_object()).ok_or(invalid)?;
+    let usage = SessionUsage::deserialize(raw).map_err(|_| invalid)?;
+    let total = &mut state.public.usage;
+    for (sum, amount) in [
+        (&mut total.input, usage.input),
+        (&mut total.output, usage.output),
+        (&mut total.cache_read, usage.cache_read),
+        (&mut total.cache_write, usage.cache_write),
+    ] {
+        *sum = sum
             .checked_add(amount)
-            .filter(|value| *value <= 9_007_199_254_740_991)
-            .ok_or(SessionCorruption {
-                code: CorruptionCode::InvalidFact,
-                line,
-                seq: Some(seq),
-            })?;
+            .filter(|n| *n <= 9_007_199_254_740_991)
+            .ok_or(invalid)?;
     }
     Ok(())
 }
 
 fn apply_fact(state: &mut InternalState, value: &Value, line: usize) -> Result<()> {
-    let fact = object(value, CorruptionCode::InvalidFact, line, None)?;
-    let seq = safe_integer(fact.get("seq"), CorruptionCode::InvalidFact, line, None, 1)?;
+    let unsequenced = SessionCorruption {
+        code: CorruptionCode::InvalidFact,
+        line,
+        seq: None,
+    };
+    let fact = object(value, unsequenced)?;
+    let seq = safe_integer(fact.get("seq"), unsequenced, 1)?;
     if seq != state.next_seq {
         return fail(CorruptionCode::SeqMismatch, line, Some(seq));
     }
-    let fact_id = id(fact.get("id"), CorruptionCode::InvalidFact, line, Some(seq))?;
-    safe_integer(
-        fact.get("timestamp"),
-        CorruptionCode::InvalidFact,
-        line,
-        Some(seq),
-        0,
-    )?;
+    let invalid = SessionCorruption {
+        seq: Some(seq),
+        ..unsequenced
+    };
+    let fact_id = id(fact.get("id"), invalid)?;
+    safe_integer(fact.get("timestamp"), invalid, 0)?;
     if state.ids.contains(&fact_id) {
         return fail(CorruptionCode::DuplicateId, line, Some(seq));
     }
@@ -2025,7 +1544,7 @@ fn apply_fact(state: &mut InternalState, value: &Value, line: usize) -> Result<(
         Some("entry") => apply_entry(state, &fact, line, seq, &fact_id)?,
         Some("record") => apply_record(state, &fact, line, seq, &fact_id)?,
         Some("usage") => apply_usage(state, &fact, line, seq)?,
-        _ => return fail(CorruptionCode::InvalidFact, line, Some(seq)),
+        _ => return Err(invalid),
     }
     if state.reserved_ids.contains_key(&fact_id) {
         return fail(CorruptionCode::DuplicateId, line, Some(seq));
@@ -2077,7 +1596,12 @@ fn validate_transcript(messages: &[Value], line: usize, seq: Option<u64>) -> Res
 }
 
 fn validate_header(value: &Value, line: usize) -> Result<SessionHeader> {
-    let header = object(value, CorruptionCode::InvalidHeader, line, None)?;
+    let invalid = SessionCorruption {
+        code: CorruptionCode::InvalidHeader,
+        line,
+        seq: None,
+    };
+    let header = object(value, invalid)?;
     exact(
         &header,
         &[
@@ -2090,246 +1614,79 @@ fn validate_header(value: &Value, line: usize) -> Result<SessionHeader> {
             "model",
             "environmentIdentity",
         ],
-        CorruptionCode::InvalidHeader,
-        line,
-        None,
+        invalid,
     )?;
     if header.get("kind").and_then(Value::as_str) != Some("header") {
-        return fail(CorruptionCode::InvalidHeader, line, None);
+        return Err(invalid);
     }
     if header.get("version").and_then(Value::as_u64) != Some(2) {
         return fail(CorruptionCode::UnsupportedVersion, line, None);
     }
     Ok(SessionHeader {
-        id: id(header.get("id"), CorruptionCode::InvalidHeader, line, None)?,
-        created_at: safe_integer(
-            header.get("createdAt"),
-            CorruptionCode::InvalidHeader,
-            line,
-            None,
-            0,
-        )?,
-        cwd: string(header.get("cwd"), CorruptionCode::InvalidHeader, line, None)?,
-        provider: string(
-            header.get("provider"),
-            CorruptionCode::InvalidHeader,
-            line,
-            None,
-        )?,
-        model: string(
-            header.get("model"),
-            CorruptionCode::InvalidHeader,
-            line,
-            None,
-        )?,
-        environment_identity: string(
-            header.get("environmentIdentity"),
-            CorruptionCode::InvalidHeader,
-            line,
-            None,
-        )?,
+        id: id(header.get("id"), invalid)?,
+        created_at: safe_integer(header.get("createdAt"), invalid, 0)?,
+        cwd: string(header.get("cwd"), invalid)?,
+        provider: string(header.get("provider"), invalid)?,
+        model: string(header.get("model"), invalid)?,
+        environment_identity: string(header.get("environmentIdentity"), invalid)?,
     })
 }
 
-struct JsonScanner<'a> {
-    source: &'a str,
-    index: usize,
-    line: usize,
-}
+struct UniqueValue(Value);
 
-impl JsonScanner<'_> {
-    fn malformed<T>(&self) -> Result<T> {
-        fail(CorruptionCode::MalformedJson, self.line, None)
-    }
-
-    fn whitespace(&mut self) {
-        while self
-            .source
-            .as_bytes()
-            .get(self.index)
-            .is_some_and(u8::is_ascii_whitespace)
-        {
-            self.index += 1;
-        }
-    }
-
-    fn string(&mut self) -> Result<String> {
-        let start = self.index;
-        if self.source.as_bytes().get(self.index) != Some(&b'"') {
-            return self.malformed();
-        }
-        self.index += 1;
-        while let Some(byte) = self.source.as_bytes().get(self.index).copied() {
-            match byte {
-                b'"' => {
-                    self.index += 1;
-                    return serde_json::from_str(&self.source[start..self.index]).map_err(|_| {
-                        SessionCorruption {
-                            code: CorruptionCode::MalformedJson,
-                            line: self.line,
-                            seq: None,
-                        }
-                    });
-                }
-                b'\\' => {
-                    self.index += 1;
-                    let Some(escape) = self.source.as_bytes().get(self.index).copied() else {
-                        return self.malformed();
-                    };
-                    self.index += 1;
-                    if escape != b'u' {
-                        if !matches!(
-                            escape,
-                            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't'
-                        ) {
-                            return self.malformed();
-                        }
-                        continue;
-                    }
-                    let high = self.hex_quad()?;
-                    if (0xd800..=0xdbff).contains(&high) {
-                        if self.source.as_bytes().get(self.index..self.index + 2) != Some(b"\\u") {
-                            return self.malformed();
-                        }
-                        self.index += 2;
-                        let low = self.hex_quad()?;
-                        if !(0xdc00..=0xdfff).contains(&low) {
-                            return self.malformed();
-                        }
-                    } else if (0xdc00..=0xdfff).contains(&high) {
-                        return self.malformed();
-                    }
-                }
-                0x00..=0x1f => return self.malformed(),
-                0x20..=0x7f => self.index += 1,
-                _ => {
-                    let character =
-                        self.source[self.index..]
-                            .chars()
-                            .next()
-                            .ok_or(SessionCorruption {
-                                code: CorruptionCode::MalformedJson,
-                                line: self.line,
-                                seq: None,
-                            })?;
-                    self.index += character.len_utf8();
-                }
-            }
-        }
-        self.malformed()
-    }
-
-    fn hex_quad(&mut self) -> Result<u16> {
-        let end = self.index + 4;
-        let Some(value) = self.source.get(self.index..end) else {
-            return self.malformed();
-        };
-        if !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return self.malformed();
-        }
-        self.index = end;
-        u16::from_str_radix(value, 16).map_err(|_| SessionCorruption {
-            code: CorruptionCode::MalformedJson,
-            line: self.line,
-            seq: None,
-        })
-    }
-
-    fn value(&mut self) -> Result<()> {
-        self.whitespace();
-        match self.source.as_bytes().get(self.index).copied() {
-            Some(b'{') => self.object(),
-            Some(b'[') => self.array(),
-            Some(b'"') => self.string().map(|_| ()),
-            Some(_) => self.primitive(),
-            None => self.malformed(),
-        }
-    }
-
-    fn object(&mut self) -> Result<()> {
-        self.index += 1;
-        self.whitespace();
-        let mut keys = HashSet::new();
-        if self.source.as_bytes().get(self.index) == Some(&b'}') {
-            self.index += 1;
-            return Ok(());
-        }
-        loop {
-            self.whitespace();
-            if !keys.insert(self.string()?) {
-                return self.malformed();
-            }
-            self.whitespace();
-            if self.source.as_bytes().get(self.index) != Some(&b':') {
-                return self.malformed();
-            }
-            self.index += 1;
-            self.value()?;
-            self.whitespace();
-            match self.source.as_bytes().get(self.index) {
-                Some(b'}') => {
-                    self.index += 1;
-                    return Ok(());
-                }
-                Some(b',') => self.index += 1,
-                _ => return self.malformed(),
-            }
-        }
-    }
-
-    fn array(&mut self) -> Result<()> {
-        self.index += 1;
-        self.whitespace();
-        if self.source.as_bytes().get(self.index) == Some(&b']') {
-            self.index += 1;
-            return Ok(());
-        }
-        loop {
-            self.value()?;
-            self.whitespace();
-            match self.source.as_bytes().get(self.index) {
-                Some(b']') => {
-                    self.index += 1;
-                    return Ok(());
-                }
-                Some(b',') => self.index += 1,
-                _ => return self.malformed(),
-            }
-        }
-    }
-
-    fn primitive(&mut self) -> Result<()> {
-        let start = self.index;
-        while self
-            .source
-            .as_bytes()
-            .get(self.index)
-            .is_some_and(|byte| !byte.is_ascii_whitespace() && !matches!(byte, b',' | b']' | b'}'))
-        {
-            self.index += 1;
-        }
-        serde_json::from_str::<Value>(&self.source[start..self.index])
-            .map(|_| ())
-            .map_err(|_| SessionCorruption {
-                code: CorruptionCode::MalformedJson,
-                line: self.line,
-                seq: None,
-            })
+impl<'de> Deserialize<'de> for UniqueValue {
+    fn deserialize<D: de::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        deserializer.deserialize_any(UniqueVisitor).map(Self)
     }
 }
 
-fn scan_json(source: &str, line: usize) -> Result<()> {
-    let mut scanner = JsonScanner {
-        source,
-        index: 0,
-        line,
-    };
-    scanner.value()?;
-    scanner.whitespace();
-    if scanner.index != source.len() {
-        return scanner.malformed();
+struct UniqueVisitor;
+
+impl<'de> Visitor<'de> for UniqueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON with unique object keys")
     }
-    Ok(())
+
+    fn visit_unit<E>(self) -> std::result::Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_bool<E>(self, v: bool) -> std::result::Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_i64<E>(self, v: i64) -> std::result::Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_u64<E>(self, v: u64) -> std::result::Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_f64<E>(self, v: f64) -> std::result::Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_str<E>(self, v: &str) -> std::result::Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Value, A::Error> {
+        let mut values = Vec::new();
+        while let Some(UniqueValue(value)) = seq.next_element()? {
+            values.push(value);
+        }
+        Ok(Value::Array(values))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Value, A::Error> {
+        let mut values = Map::new();
+        while let Some((key, UniqueValue(value))) = map.next_entry::<String, UniqueValue>()? {
+            if values.insert(key, value).is_some() {
+                return Err(de::Error::custom("duplicate JSON key"));
+            }
+        }
+        Ok(Value::Object(values))
+    }
 }
 
 fn parse_line(source: &[u8], line: usize) -> Result<Value> {
@@ -2339,17 +1696,13 @@ fn parse_line(source: &[u8], line: usize) -> Result<Value> {
     if source.ends_with(b"\r") {
         return fail(CorruptionCode::CrlfNotAllowed, line, None);
     }
-    let source = std::str::from_utf8(source).map_err(|_| SessionCorruption {
-        code: CorruptionCode::MalformedJson,
-        line,
-        seq: None,
-    })?;
-    scan_json(source, line)?;
-    serde_json::from_str(source).map_err(|_| SessionCorruption {
-        code: CorruptionCode::MalformedJson,
-        line,
-        seq: None,
-    })
+    serde_json::from_slice::<UniqueValue>(source)
+        .map(|v| v.0)
+        .map_err(|_| SessionCorruption {
+            code: CorruptionCode::MalformedJson,
+            line,
+            seq: None,
+        })
 }
 
 pub fn reduce_session(bytes: &[u8]) -> Result<SessionState> {
@@ -2411,18 +1764,16 @@ pub fn reduce_session(bytes: &[u8]) -> Result<SessionState> {
         let line = index + 1;
         let value = parse_line(source, line)?;
         let facts = match &value {
-            Value::Array(values) if values.is_empty() => {
-                return fail(CorruptionCode::EmptyTransaction, line, None);
-            }
-            Value::Array(values) => values.clone(),
-            _ => vec![value],
+            Value::Array(values) => values.as_slice(),
+            _ => std::slice::from_ref(&value),
         };
-        let mut next = state.clone();
-        for fact in &facts {
-            apply_fact(&mut next, fact, line)?;
+        if facts.is_empty() {
+            return fail(CorruptionCode::EmptyTransaction, line, None);
         }
-        validate_transcript(&next.public.transcript, line, Some(next.next_seq - 1))?;
-        state = next;
+        for fact in facts {
+            apply_fact(&mut state, fact, line)?;
+        }
+        validate_transcript(&state.public.transcript, line, Some(state.next_seq - 1))?;
     }
     Ok(state.public)
 }

@@ -1,4 +1,3 @@
-import copy
 import hashlib
 import json
 import re
@@ -133,20 +132,6 @@ def reserve(state: dict[str, Any], value: Any, line: int, seq: int, kind: str = 
     return key
 
 
-def canonical_configuration(value: Any) -> str:
-    if isinstance(value, str):
-        for character in value:
-            if 0xD800 <= ord(character) <= 0xDFFF:
-                raise ValueError("invalid Unicode scalar string")
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    if isinstance(value, list):
-        return "[" + ",".join(canonical_configuration(item) for item in value) + "]"
-    if not isinstance(value, dict):
-        raise ValueError("configuration supports strings, arrays, and objects only")
-    keys = sorted(value, key=lambda key: key.encode("utf-16-be", "surrogatepass"))
-    return "{" + ",".join(f"{canonical_configuration(key)}:{canonical_configuration(value[key])}" for key in keys) + "}"
-
-
 def configuration(value: Any, line: int, seq: int) -> dict[str, Any]:
     snapshot = obj(value, "INVALID_FACT", line, seq)
     exact(snapshot, ["model", "systemPromptDigest", "tools", "adapterIdentity", "routingIdentity", "outputOptionsDigest"], "INVALID_FACT", line, seq)
@@ -174,9 +159,9 @@ def configuration(value: Any, line: int, seq: int) -> dict[str, Any]:
     return {"model": model, "systemPromptDigest": prompt_digest, "tools": tools, "adapterIdentity": adapter, "routingIdentity": routing, "outputOptionsDigest": output_digest}
 
 
-def configuration_digest(snapshot: dict[str, Any]) -> str:
-    digest = hashlib.sha256(canonical_configuration(snapshot).encode()).hexdigest()
-    return f"sha256:{digest}"
+def canonical_digest(value: Any) -> str:
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
 def get_operation(state: dict[str, Any], value: Any, line: int, seq: int):
@@ -213,26 +198,8 @@ SYNTHETIC_CONTENT = {
 }
 
 
-def canonical_value(value: Any) -> str:
-    if value is None or isinstance(value, (bool, int, float)):
-        return json.dumps(value, separators=(",", ":"))
-    if isinstance(value, str):
-        return canonical_configuration(value)
-    if isinstance(value, list):
-        return "[" + ",".join(canonical_value(item) for item in value) + "]"
-    if not isinstance(value, dict):
-        raise ValueError("unsupported canonical value")
-    return "{" + ",".join(f"{canonical_configuration(key)}:{canonical_value(value[key])}" for key in sorted(value)) + "}"
-
-
-def source_digest(state: dict[str, Any], input_entry_id: str) -> str:
-    source = []
-    for source_id, info in state["entries"].items():
-        if info["entry"].get("type") == "message":
-            source.append({"sourceEntryId": source_id, "message": info["entry"]["message"]})
-        if source_id == input_entry_id:
-            break
-    return "sha256:" + hashlib.sha256(canonical_value(source).encode()).hexdigest()
+def source_digest(messages: list[dict]) -> str:
+    return canonical_digest([{"sourceEntryId": item["id"], "message": item["message"]} for item in messages])
 
 
 def validate_synthetic_content(reason: str, content: str, line: int, seq: int):
@@ -427,17 +394,18 @@ def apply_record(state: dict[str, Any], fact: dict[str, Any], line: int):
         if not isinstance(compacted_ids, list) or not compacted_ids or not isinstance(retained_ids, list):
             fail("INVALID_FACT", line, seq)
         partition = [uuid(value, "INVALID_FACT", line, seq) for value in [*compacted_ids, *retained_ids]]
-        source_ids = [entry_id for entry_id, info in state["entries"].items() if info["entry"].get("type") == "message"]
-        try:
-            input_index = source_ids.index(input_id)
-        except ValueError:
-            fail("INVALID_REFERENCE", line, seq)
-        if partition != source_ids[: input_index + 1]:
+        source = []
+        for entry_id, info in state["entries"].items():
+            if info["entry"]["type"] == "message":
+                source.append({"id": entry_id, "message": info["entry"]["message"]})
+            if entry_id == input_id:
+                break
+        if partition[-1] != input_id or partition != [item["id"] for item in source]:
             fail("INVALID_REFERENCE", line, seq)
         source_digest_value = record.get("sourceDigest")
         if not isinstance(source_digest_value, str) or not DIGEST.fullmatch(source_digest_value):
             fail("INVALID_FACT", line, seq)
-        if source_digest(state, input_id) != source_digest_value:
+        if source_digest(source) != source_digest_value:
             fail("INVALID_REFERENCE", line, seq)
         state["operations"][operation_id] = {"kind": "compaction", "finished": False, "inputThroughEntryId": input_id, "resultEntryId": result_id}
         state["operation"] = {"kind": "compaction", "operationId": operation_id, "inputThroughEntryId": input_id, "resultEntryId": result_id, "abortRequested": False}
@@ -459,7 +427,7 @@ def apply_record(state: dict[str, Any], fact: dict[str, Any], line: int):
             fail("INVALID_TRANSITION", line, seq)
         snapshot = configuration(record.get("configurationSnapshot"), line, seq)
         digest = record.get("configurationDigest")
-        if not isinstance(digest, str) or not DIGEST.fullmatch(digest) or configuration_digest(snapshot) != digest:
+        if not isinstance(digest, str) or not DIGEST.fullmatch(digest) or canonical_digest(snapshot) != digest:
             fail("INVALID_FACT", line, seq)
         prior = state["steps"].get(step_id, [])
         active = state["operation"].get("step")
@@ -603,7 +571,6 @@ def apply_record(state: dict[str, Any], fact: dict[str, Any], line: int):
         finish_operation(state, record, line, seq)
     else:
         fail("INVALID_FACT", line, seq)
-    state["records"][fact["id"]] = record
 
 
 def finish_operation(state: dict[str, Any], record: dict[str, Any], line: int, seq: int):
@@ -782,7 +749,6 @@ def reduce_session(data: bytes) -> dict[str, Any]:
         "ids": set(),
         "reserved": {},
         "entries": {},
-        "records": {},
         "operations": {},
         "attempts": {},
         "steps": {},
@@ -794,9 +760,7 @@ def reduce_session(data: bytes) -> dict[str, Any]:
         transaction = value if isinstance(value, list) else [value]
         if not transaction:
             fail("EMPTY_TRANSACTION", index)
-        candidate = copy.deepcopy(state)
         for fact in transaction:
-            apply_fact(candidate, fact, index)
-        validate_transcript(candidate["transcript"], index, candidate["nextSeq"] - 1)
-        state = candidate
+            apply_fact(state, fact, index)
+        validate_transcript(state["transcript"], index, state["nextSeq"] - 1)
     return {key: state[key] for key in ("header", "transcript", "activeContext", "usage", "operation", "repairedLength")}

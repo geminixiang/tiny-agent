@@ -3,8 +3,10 @@ import io
 import json
 import os
 import re
+import termios
 import threading
 import time
+import tty
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
@@ -15,8 +17,9 @@ from unittest.mock import patch
 
 from tiny_agent import agent as tiny
 from tiny_agent import cli
-from tiny_agent.cli import Terminal
-from tiny_agent.session.reducer import configuration_digest, reduce_session, source_digest
+from tiny_agent.session.reducer import canonical_digest, reduce_session, source_digest
+from tiny_agent.settings import DEFAULT_MODEL
+from tiny_agent.terminal import Terminal
 
 FIXTURES = Path(__file__).resolve().parents[2] / "schemas/session/fixtures"
 LOCAL_TOOL_CONTRACT = json.loads((Path(__file__).resolve().parents[2] / "schemas/tools/local-tool-contract.json").read_text(encoding="utf-8"))
@@ -431,7 +434,7 @@ class TinyAgentTest(unittest.IsolatedAsyncioTestCase):
         agent = tiny.Agent(session=session, requester=lambda *_: async_value(next(replies)), tools=[read_tool])
         if snapshot:
             agent.configuration = snapshot
-            agent.configuration_digest = configuration_digest(snapshot)
+            agent.configuration_digest = canonical_digest(snapshot)
         return agent, session
 
     async def test_recovers_open_attempt_and_is_idempotent(self):
@@ -491,7 +494,7 @@ class TinyAgentTest(unittest.IsolatedAsyncioTestCase):
         agent = tiny.Agent(session=session, requester=lambda *_: async_value(next(replies)), tools=[custom_read])
         snapshot = state["operation"]["step"]["configurationSnapshot"]
         agent.configuration = snapshot
-        agent.configuration_digest = configuration_digest(snapshot)
+        agent.configuration_digest = canonical_digest(snapshot)
         with patch.dict(os.environ, {"TINY_AGENT_ENVIRONMENT_IDENTITY": "fixture"}):
             self.assertEqual(await agent.resume_session(), "recovered custom")
         self.assertFalse(executions)
@@ -616,7 +619,7 @@ class TinyAgentTest(unittest.IsolatedAsyncioTestCase):
                     "resultEntryId": result_id,
                     "compactedEntryIds": [item["id"] for item in source[:2]],
                     "retainedEntryIds": [item["id"] for item in source[2:]],
-                    "sourceDigest": source_digest(agent._full_state(), source[-1]["id"]),
+                    "sourceDigest": source_digest(source),
                 },
             }
         )
@@ -627,7 +630,6 @@ class TinyAgentTest(unittest.IsolatedAsyncioTestCase):
             return {"choices": [{"message": {"role": "assistant", "content": "discard"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 11, "completion_tokens": 6}}
 
         agent = tiny.Agent(session=session, requester=reply)
-        agent.configuration_digest = agent.configuration_digest
         await agent.resume_session()
         self.assertEqual(session.load()["usage"], {"input": 51, "output": 14, "cacheRead": 0, "cacheWrite": 0})
         await self.assert_aborted_reopens_idempotently(session, "answer 3", {"input": 51, "output": 14})
@@ -635,7 +637,6 @@ class TinyAgentTest(unittest.IsolatedAsyncioTestCase):
     async def test_recovers_open_and_committed_compaction_idempotently(self):
         session = tiny.Session.create(tiny.ROOT)
         agent = await self._completed_conversation(session)
-        state = session.load()
         source = agent._message_facts()
         input_id = source[-1]["id"]
         compacted, retained = source[:2], source[2:]
@@ -651,7 +652,7 @@ class TinyAgentTest(unittest.IsolatedAsyncioTestCase):
                     "resultEntryId": result_id,
                     "compactedEntryIds": [item["id"] for item in compacted],
                     "retainedEntryIds": [item["id"] for item in retained],
-                    "sourceDigest": source_digest(agent._full_state(), input_id),
+                    "sourceDigest": source_digest(source),
                 },
             }
         )
@@ -729,7 +730,7 @@ class TinyAgentTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(
             any(fact.get("kind") == "tool_log" for line in session.path.read_text().splitlines()[1:] for fact in (json.loads(line) if isinstance(json.loads(line), list) else [json.loads(line)]))
         )
-        self.assertEqual(requests[0]["model"], os.getenv("TINY_MODEL") or tiny.DEFAULT_MODEL)
+        self.assertEqual(requests[0]["model"], os.getenv("TINY_MODEL") or DEFAULT_MODEL)
         session.close()
 
     async def test_provider_fields_are_normalized_before_session_persistence(self):
@@ -1163,15 +1164,15 @@ class TinyAgentTest(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(cli.sys.stdin, "fileno", return_value=9),
             patch.object(cli.sys.stdin, "isatty", return_value=True),
-            patch.object(cli.termios, "tcgetattr", side_effect=[old, current]),
-            patch.object(cli.tty, "setraw") as setraw,
-            patch.object(cli.termios, "tcsetattr") as tcsetattr,
+            patch.object(termios, "tcgetattr", side_effect=[old, current]),
+            patch.object(tty, "setraw") as setraw,
+            patch.object(termios, "tcsetattr") as tcsetattr,
         ):
             terminal = Terminal()
             self.assertIs(terminal.__enter__(), terminal)
         setraw.assert_called_once_with(9)
-        self.assertEqual(current[1] & (cli.termios.OPOST | cli.termios.ONLCR), cli.termios.OPOST | cli.termios.ONLCR)
-        tcsetattr.assert_called_once_with(9, cli.termios.TCSANOW, current)
+        self.assertEqual(current[1] & (termios.OPOST | termios.ONLCR), termios.OPOST | termios.ONLCR)
+        tcsetattr.assert_called_once_with(9, termios.TCSANOW, current)
 
     async def test_terminal_display_position(self):
         self.assertEqual(Terminal.display_position("你a", 80), (0, 3))

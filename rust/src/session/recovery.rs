@@ -3,13 +3,10 @@ use serde_json::{Value, json};
 
 use crate::session_reducer::{OperationState, SessionState, ToolCallState};
 
-pub const SYNTHETIC_INVALID_ARGUMENTS: &str =
-    "Error: Tool arguments were invalid; the tool was not executed.";
-pub const SYNTHETIC_UNKNOWN_TOOL: &str = "Error: Unknown tool; the tool was not executed.";
-pub const SYNTHETIC_TRUNCATED: &str = "Error: Tool call arguments were truncated by the model token limit; the tool was not executed.";
-pub const SYNTHETIC_ABORTED: &str = "Operation aborted before execution.";
-pub const SYNTHETIC_INTERRUPTED: &str =
-    "Operation interrupted after execution status became unknown; the tool was not replayed.";
+pub use crate::session_reducer::{
+    SYNTHETIC_ABORTED, SYNTHETIC_INTERRUPTED, SYNTHETIC_INVALID_ARGUMENTS, SYNTHETIC_TRUNCATED,
+    SYNTHETIC_UNKNOWN_TOOL,
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -70,7 +67,7 @@ fn synthetic(assistant_id: &str, index: usize, tool_call: &Value, reason: &str) 
         "toolCallId": call_id,
         "toolName": tool_name,
         "reason": reason,
-        "content": synthetic_content(reason),
+        "content": crate::session_reducer::synthetic_content(reason),
     })
 }
 
@@ -85,16 +82,6 @@ fn interrupted(tool: &ToolCallState) -> Value {
         "reason": "interrupted",
         "content": SYNTHETIC_INTERRUPTED,
     })
-}
-
-fn synthetic_content(reason: &str) -> &'static str {
-    match reason {
-        "invalidArguments" => SYNTHETIC_INVALID_ARGUMENTS,
-        "unknownTool" => SYNTHETIC_UNKNOWN_TOOL,
-        "truncated" => SYNTHETIC_TRUNCATED,
-        "aborted" => SYNTHETIC_ABORTED,
-        _ => SYNTHETIC_INTERRUPTED,
-    }
 }
 
 fn processed_calls(state: &SessionState, assistant_id: &str, calls: &[Value]) -> Vec<bool> {

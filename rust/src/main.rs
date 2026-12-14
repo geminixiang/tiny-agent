@@ -174,118 +174,6 @@ impl Drop for ActiveBg {
     }
 }
 
-fn run_json_cli(parsed: CliArgs) -> Result<i32, String> {
-    if parsed.prompt.is_empty() {
-        return Err("--json requires a one-shot prompt.".into());
-    }
-    let lifecycle = create_lifecycle(true);
-    let _active_lifecycle = ActiveLifecycle(lifecycle.clone());
-    let startup_started = Instant::now();
-    lifecycle.observe(serde_json::json!({
-        "type":"startup.started", "timestamp":timestamp(), "model":model_name(),
-        "runtime":"rust", "plugins":parsed.plugins, "mcp":parsed.mcp,
-    }));
-    let configs = match load_mcp_configs(&parsed.mcp) {
-        Ok(configs) => configs,
-        Err(error) => {
-            complete_startup(
-                &lifecycle,
-                startup_started,
-                "failed",
-                Some("startup_setup_error"),
-            );
-            return Err(error);
-        }
-    };
-    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    let cwd = cwd.to_string_lossy().to_string();
-    let _active_bg = ActiveBg { cwd: cwd.clone() };
-    let skills = match load_skills(parsed.extras, &cwd) {
-        Ok(skills) => skills,
-        Err(error) => {
-            complete_startup(
-                &lifecycle,
-                startup_started,
-                "failed",
-                Some("startup_setup_error"),
-            );
-            return Err(error);
-        }
-    };
-    let instructions = load_project_instructions(&cwd);
-    let session = match if parsed.session_id.is_empty() {
-        Session::create_new(std::path::Path::new(&cwd), &model_name())
-    } else {
-        Session::open(&parsed.session_id, std::path::Path::new(&cwd))
-    } {
-        Ok(session) => session,
-        Err(error) => {
-            complete_startup(
-                &lifecycle,
-                startup_started,
-                "failed",
-                Some("startup_setup_error"),
-            );
-            return Err(error);
-        }
-    };
-    lifecycle.observe(serde_json::json!({
-        "type":"session.attached", "timestamp":timestamp(), "sessionId":session.id,
-        "resumed":!parsed.session_id.is_empty(),
-    }));
-
-    let mut loaded_mcp = ActiveMcp(Vec::new());
-    for config in configs {
-        let alias = config.alias().to_string();
-        let connection_started = Instant::now();
-        lifecycle.observe(serde_json::json!({
-            "type":"mcp.started", "timestamp":timestamp(), "server":alias,
-        }));
-        match load_mcp_tools(config) {
-            Ok(loaded) => {
-                lifecycle.observe(serde_json::json!({
-                    "type":"mcp.completed", "timestamp":timestamp(), "server":alias,
-                    "protocolVersion":loaded.protocol_version, "toolCount":loaded.tools.len(),
-                    "durationMs":connection_started.elapsed().as_secs_f64() * 1000.0,
-                    "outcome":"succeeded",
-                }));
-                loaded_mcp.0.push(loaded);
-            }
-            Err(error) => {
-                lifecycle.observe(serde_json::json!({
-                    "type":"mcp.completed", "timestamp":timestamp(), "server":alias,
-                    "durationMs":connection_started.elapsed().as_secs_f64() * 1000.0,
-                    "outcome":"failed", "errorType":mcp_failure_cause(&error),
-                }));
-                complete_startup(
-                    &lifecycle,
-                    startup_started,
-                    "failed",
-                    Some("mcp_setup_error"),
-                );
-                return Ok(1);
-            }
-        }
-    }
-
-    let mut agent = new_agent(skills, Some(session), instructions, &cwd);
-    agent.local_tools = parsed.plugins;
-    agent.mcp_tools = loaded_mcp
-        .0
-        .iter()
-        .flat_map(|loaded| loaded.tools.clone())
-        .collect();
-    agent.set_lifecycle(lifecycle.clone());
-    complete_startup(&lifecycle, startup_started, "succeeded", None);
-    let outcome = (|| {
-        if !parsed.session_id.is_empty() {
-            agent.resume_session()?;
-        }
-        agent.run_agent_loop(&parsed.prompt)
-    })();
-    Ok(if outcome.is_ok() { 0 } else { 1 })
-}
-
 fn print_help() {
     println!(
         "tiny-rs - minimal AI coding agent\n\nUsage:\n  tiny-rs [OPTIONS] [PROMPT]\n\nOptions:\n  --json                 Run a one-shot prompt and emit JSON events\n  --session <ID>         Resume an existing session\n  --cwd <DIR>            Run in a different working directory\n  --skill <NAME>         Load an additional skill (repeatable)\n  --mcp <ALIAS[,ALIAS]>  Enable MCP server(s) (repeatable)\n  --plugin <NAME[,NAME]> Enable selected local plugin(s) (repeatable)\n  -h, --help             Show this help message\n\nInteractive commands:\n  /compact               Compact the current session\n  /skill:<NAME> [TEXT]   Run a loaded skill\n  /exit                  Exit the agent"
@@ -305,60 +193,36 @@ fn run_cli(args: Vec<String>, resume_token: Option<String>) -> Result<i32, Strin
         }
         std::env::set_current_dir(path).map_err(|error| error.to_string())?;
     }
-    if parsed.json {
-        return run_json_cli(parsed);
+    if parsed.json && parsed.prompt.is_empty() {
+        return Err("--json requires a one-shot prompt.".into());
     }
-    let lifecycle = create_lifecycle(false);
+    let lifecycle = create_lifecycle(parsed.json);
     let _active_lifecycle = ActiveLifecycle(lifecycle.clone());
     let startup_started = Instant::now();
     lifecycle.observe(serde_json::json!({
         "type":"startup.started", "timestamp":timestamp(), "model":model_name(),
         "runtime":"rust", "plugins":parsed.plugins, "mcp":parsed.mcp,
     }));
-    let configs = match load_mcp_configs(&parsed.mcp) {
-        Ok(configs) => configs,
-        Err(error) => {
-            complete_startup(
-                &lifecycle,
-                startup_started,
-                "failed",
-                Some("startup_setup_error"),
-            );
-            return Err(error);
-        }
+    let setup_failed = |_: &String| {
+        complete_startup(
+            &lifecycle,
+            startup_started,
+            "failed",
+            Some("startup_setup_error"),
+        );
     };
+    let configs = load_mcp_configs(&parsed.mcp).inspect_err(setup_failed)?;
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let cwd = cwd.to_string_lossy().to_string();
     let _active_bg = ActiveBg { cwd: cwd.clone() };
-    let skills = match load_skills(parsed.extras.clone(), &cwd) {
-        Ok(skills) => skills,
-        Err(error) => {
-            complete_startup(
-                &lifecycle,
-                startup_started,
-                "failed",
-                Some("startup_setup_error"),
-            );
-            return Err(error);
-        }
-    };
+    let skills = load_skills(parsed.extras.clone(), &cwd).inspect_err(setup_failed)?;
     let instructions = load_project_instructions(&cwd);
-    let session = match if parsed.session_id.is_empty() {
+    let session = if parsed.session_id.is_empty() {
         Session::create_new(std::path::Path::new(&cwd), &model_name())
     } else {
         Session::open(&parsed.session_id, std::path::Path::new(&cwd))
-    } {
-        Ok(session) => session,
-        Err(error) => {
-            complete_startup(
-                &lifecycle,
-                startup_started,
-                "failed",
-                Some("startup_setup_error"),
-            );
-            return Err(error);
-        }
-    };
+    }
+    .inspect_err(setup_failed)?;
     let session_id = session.id.clone();
     let session_path = session.path.to_string_lossy().into_owned();
     let is_restored = !parsed.session_id.is_empty();
@@ -396,6 +260,9 @@ fn run_cli(args: Vec<String>, resume_token: Option<String>) -> Result<i32, Strin
                     "failed",
                     Some("mcp_setup_error"),
                 );
+                if parsed.json {
+                    return Ok(1);
+                }
                 return Err(format!("MCP {alias} failed: {cause}"));
             }
         }
@@ -410,6 +277,12 @@ fn run_cli(args: Vec<String>, resume_token: Option<String>) -> Result<i32, Strin
         .collect();
     agent.set_lifecycle(lifecycle.clone());
     complete_startup(&lifecycle, startup_started, "succeeded", None);
+    if parsed.json {
+        if is_restored && agent.resume_session().is_err() {
+            return Ok(1);
+        }
+        return Ok(i32::from(agent.run_agent_loop(&parsed.prompt).is_err()));
+    }
     let agent = Arc::new(Mutex::new(agent));
     let mut term = Terminal::from_stdin(Box::new(std::io::stdout()));
     let out = term.output();

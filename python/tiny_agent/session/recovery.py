@@ -1,10 +1,9 @@
 import json
-from typing import Any
 
 from .reducer import SYNTHETIC_CONTENT
 
 
-def _synthetic(assistant_id, index, call, reason, tool=None):
+def synthetic_result(assistant_id, index, call, reason, tool=None):
     value = {
         "assistantEntryId": assistant_id,
         "toolIndex": index,
@@ -52,9 +51,9 @@ def plan_recovery(state: dict, current: dict) -> dict:
             for index, call in enumerate(assistant["calls"]):
                 tool = started.get((assistant["assistantEntryId"], index))
                 if tool and tool["status"] == "pending":
-                    results.append(_synthetic(assistant["assistantEntryId"], index, call, "interrupted", tool))
+                    results.append(synthetic_result(assistant["assistantEntryId"], index, call, "interrupted", tool))
                 elif not tool:
-                    results.append(_synthetic(assistant["assistantEntryId"], index, call, "aborted"))
+                    results.append(synthetic_result(assistant["assistantEntryId"], index, call, "aborted"))
             if results:
                 return {"type": "appendSynthetic", "results": results}
         return {"type": "finish", "outcome": "aborted"}
@@ -78,7 +77,7 @@ def plan_recovery(state: dict, current: dict) -> dict:
         return {"type": "finish", "outcome": "completed", "finalEntryId": operation["resultEntryId"]}
     if step.get("stopReason") == "length" and assistant:
         processed = {(tool["assistantEntryId"], tool["toolIndex"]) for tool in operation.get("toolCalls", [])}
-        results = [_synthetic(assistant["assistantEntryId"], i, call, "truncated") for i, call in enumerate(assistant["calls"]) if (assistant["assistantEntryId"], i) not in processed]
+        results = [synthetic_result(assistant["assistantEntryId"], i, call, "truncated") for i, call in enumerate(assistant["calls"]) if (assistant["assistantEntryId"], i) not in processed]
         return {"type": "appendSynthetic", "results": results} if results else {"type": "finish", "outcome": "completed", "completion": "truncated", "finalEntryId": assistant["assistantEntryId"]}
     if not assistant:
         return {"type": "finish", "outcome": "completed", "completion": "normal", "finalEntryId": step["settledEntryId"]}
@@ -88,10 +87,10 @@ def plan_recovery(state: dict, current: dict) -> dict:
             continue
         declaration = next((tool for tool in current["tools"] if tool["name"] == call["function"]["name"]), None)
         if not declaration:
-            return {"type": "appendSynthetic", "results": [_synthetic(assistant["assistantEntryId"], index, call, "unknownTool")]}
+            return {"type": "appendSynthetic", "results": [synthetic_result(assistant["assistantEntryId"], index, call, "unknownTool")]}
         args = _json_object(call["function"].get("arguments"))
         if args is None:
-            return {"type": "appendSynthetic", "results": [_synthetic(assistant["assistantEntryId"], index, call, "invalidArguments")]}
+            return {"type": "appendSynthetic", "results": [synthetic_result(assistant["assistantEntryId"], index, call, "invalidArguments")]}
         return {"type": "startTool", "mode": "start", "assistantEntryId": assistant["assistantEntryId"], "toolIndex": index, "toolName": call["function"]["name"], "arguments": args}
     if not pending:
         return {"type": "startStep", "stepKind": "assistant", "attempt": 1, "contextThroughEntryId": operation["toolCalls"][-1]["resultEntryId"]}
@@ -114,4 +113,4 @@ def plan_recovery(state: dict, current: dict) -> dict:
     if tool["replay"] == "safe":
         return {"type": "blocked", "reason": "replay_declaration_changed"}
     call = assistant["calls"][tool["toolIndex"]]
-    return {"type": "appendSynthetic", "results": [_synthetic(tool["assistantEntryId"], tool["toolIndex"], call, "interrupted", tool)]}
+    return {"type": "appendSynthetic", "results": [synthetic_result(tool["assistantEntryId"], tool["toolIndex"], call, "interrupted", tool)]}

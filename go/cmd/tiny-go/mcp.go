@@ -655,14 +655,6 @@ func validateSharedSchema(schema map[string]any, path string, root bool) error {
 	return nil
 }
 
-func encodeMCPHeaderValue(value string) string {
-	safe := value != "" && value == strings.TrimSpace(value) && !(strings.HasPrefix(value, "=?base64?") && strings.HasSuffix(value, "?=")) && strings.IndexFunc(value, func(char rune) bool { return char != '\t' && (char < 32 || char > 126) }) < 0
-	if safe {
-		return value
-	}
-	return "=?base64?" + base64.StdEncoding.EncodeToString([]byte(value)) + "?="
-}
-
 func mapMCPToolName(alias, remote string) (string, error) {
 	encode := func(value string) string { return base64.RawURLEncoding.EncodeToString([]byte(value)) }
 	name := "mcp__" + encode(alias) + "__" + encode(remote)

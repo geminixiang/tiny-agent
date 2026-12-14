@@ -3,9 +3,7 @@ import asyncio
 import json
 import os
 import sys
-import termios
 import time
-import tty
 from contextlib import suppress
 from pathlib import Path
 

@@ -1763,6 +1763,7 @@ name = "tiny-agent-rust"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "chrono",
  "http",
  "libc",
  "opentelemetry",
@@ -1776,6 +1777,7 @@ dependencies = [
  "tokio",
  "unicode-width",
  "ureq",
+ "uuid",
 ]
 
 [[package]]

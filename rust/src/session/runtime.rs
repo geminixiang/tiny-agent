@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use crate::session::SessionFact;
 use crate::session::facts::{run_started, user_message};
 use crate::session_reducer::{
-    ConfigurationSnapshot, ConfigurationTool, OperationState, SessionState, sha256_digest,
+    ConfigurationSnapshot, ConfigurationTool, OperationState, SessionState, digest,
 };
 use crate::{Message, UsageState};
 
@@ -28,36 +28,6 @@ pub struct RuntimeConfiguration {
 pub struct SessionProjection {
     pub messages: Vec<Message>,
     pub usage: UsageState,
-}
-
-fn digest(value: &Value) -> String {
-    sha256_digest(canonical(value).as_bytes())
-}
-
-fn canonical(value: &Value) -> String {
-    match value {
-        Value::Null | Value::Bool(_) | Value::Number(_) => value.to_string(),
-        Value::String(value) => serde_json::to_string(value).unwrap(),
-        Value::Array(values) => format!(
-            "[{}]",
-            values.iter().map(canonical).collect::<Vec<_>>().join(",")
-        ),
-        Value::Object(values) => {
-            let mut keys = values.keys().collect::<Vec<_>>();
-            keys.sort();
-            format!(
-                "{{{}}}",
-                keys.into_iter()
-                    .map(|key| format!(
-                        "{}:{}",
-                        serde_json::to_string(key).unwrap(),
-                        canonical(&values[key])
-                    ))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        }
-    }
 }
 
 pub fn runtime_configuration(

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { canonicalDigest } from "../canonical-json.js";
 
 export type SessionMessage =
@@ -135,7 +136,6 @@ type InternalState = SessionState & {
     ids: Set<string>;
     reservedIds: Map<string, "identity" | "toolResult" | "compactionResult">;
     entries: Map<string, EntryInfo>;
-    records: Map<string, JsonObject>;
     operations: Map<string, OperationInfo>;
     attempts: Map<string, AttemptInfo>;
     steps: Map<string, AttemptInfo[]>;
@@ -147,7 +147,6 @@ type InternalState = SessionState & {
 
 const UUID7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
-const encoder = new TextEncoder();
 
 function fail(code: SessionCorruptionCode, line: number, seq?: number, message?: string): never {
     throw new SessionCorruption(code, line, seq, message);
@@ -224,10 +223,6 @@ function parseMessage(value: unknown, line: number, seq: number): SessionMessage
     return { role, content: message.content as string | null, tool_calls: calls };
 }
 
-function clone(state: InternalState): InternalState {
-    return structuredClone(state);
-}
-
 function reserve(
     state: InternalState,
     value: unknown,
@@ -276,141 +271,30 @@ function configuration(value: unknown, line: number, seq: number): Configuration
     };
 }
 
-function configurationDigest(snapshot: ConfigurationSnapshot) {
-    return canonicalDigest(snapshot);
-}
-
-function structurallyEqual(left: unknown, right: unknown): boolean {
-    if (left === right) return true;
-    if (Array.isArray(left) || Array.isArray(right))
-        return (
-            Array.isArray(left) &&
-            Array.isArray(right) &&
-            left.length === right.length &&
-            left.every((item, index) => structurallyEqual(item, right[index]))
-        );
-    if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
-    const leftObject = left as JsonObject;
-    const rightObject = right as JsonObject;
-    const keys = Object.keys(leftObject);
-    return (
-        keys.length === Object.keys(rightObject).length &&
-        keys.every((key) => Object.hasOwn(rightObject, key) && structurallyEqual(leftObject[key], rightObject[key]))
-    );
-}
-
-function scanJson(source: string, line: number) {
-    let index = 0;
-    const whitespace = () => {
-        while ([" ", "\t", "\n", "\r"].includes(source[index] ?? "")) index++;
-    };
-    const jsonString = () => {
-        if (source[index++] !== '"') fail("MALFORMED_JSON", line);
-        let decoded = "";
-        while (index < source.length && source[index] !== '"') {
-            const character = source[index++];
-            if (character === "\\") {
-                const escape = source[index++];
-                if (escape === "u") {
-                    const hex = source.slice(index, index + 4);
-                    if (!/^[0-9a-fA-F]{4}$/.test(hex)) fail("MALFORMED_JSON", line);
-                    index += 4;
-                    const code = Number.parseInt(hex, 16);
-                    if (code >= 0xd800 && code <= 0xdbff) {
-                        if (source.slice(index, index + 2) !== "\\u") fail("MALFORMED_JSON", line);
-                        const lowHex = source.slice(index + 2, index + 6);
-                        if (!/^[dD][c-fC-F][0-9a-fA-F]{2}$/.test(lowHex)) fail("MALFORMED_JSON", line);
-                        index += 6;
-                        decoded += String.fromCodePoint(
-                            0x10000 + ((code - 0xd800) << 10) + (Number.parseInt(lowHex, 16) - 0xdc00),
-                        );
-                    } else {
-                        if (code >= 0xdc00 && code <= 0xdfff) fail("MALFORMED_JSON", line);
-                        decoded += String.fromCharCode(code);
-                    }
-                    continue;
-                }
-                const escapes: Record<string, string> = {
-                    '"': '"',
-                    "\\": "\\",
-                    "/": "/",
-                    b: "\b",
-                    f: "\f",
-                    n: "\n",
-                    r: "\r",
-                    t: "\t",
-                };
-                if (!Object.hasOwn(escapes, escape)) fail("MALFORMED_JSON", line);
-                decoded += escapes[escape];
-                continue;
-            }
-            const code = character.charCodeAt(0);
-            if (code < 0x20 || (code >= 0xdc00 && code <= 0xdfff)) fail("MALFORMED_JSON", line);
-            if (code >= 0xd800 && code <= 0xdbff) {
-                const low = source[index++];
-                if (!low || low.charCodeAt(0) < 0xdc00 || low.charCodeAt(0) > 0xdfff) fail("MALFORMED_JSON", line);
-                decoded += character + low;
-            } else decoded += character;
+function parseLine(source: string, line: number): unknown {
+    if (!source) fail("BLANK_LINE", line);
+    if (source.endsWith("\r")) fail("CRLF_NOT_ALLOWED", line);
+    let value: unknown;
+    try {
+        value = JSON.parse(source);
+    } catch {
+        fail("MALFORMED_JSON", line);
+    }
+    const objects: Set<string>[] = [];
+    for (const [token, key] of source.matchAll(/[{}]|"(?:[^"\\]|\\.)*"(\s*:)?/g)) {
+        if (token === "{") objects.push(new Set());
+        else if (token === "}") objects.pop();
+        else {
+            const raw = key ? token.slice(0, -key.length) : token;
+            const text: string = raw.includes("\\") ? JSON.parse(raw) : raw.slice(1, -1);
+            if (!text.isWellFormed()) fail("MALFORMED_JSON", line);
+            if (!key) continue;
+            const keys = objects.at(-1)!;
+            if (keys.has(text)) fail("MALFORMED_JSON", line);
+            keys.add(text);
         }
-        if (source[index++] !== '"') fail("MALFORMED_JSON", line);
-        return decoded;
-    };
-    const value = (): void => {
-        whitespace();
-        if (source[index] === "{") {
-            index++;
-            whitespace();
-            const keys = new Set<string>();
-            if (source[index] === "}") {
-                index++;
-                return;
-            }
-            for (;;) {
-                whitespace();
-                const key = jsonString();
-                if (keys.has(key)) fail("MALFORMED_JSON", line);
-                keys.add(key);
-                whitespace();
-                if (source[index++] !== ":") fail("MALFORMED_JSON", line);
-                value();
-                whitespace();
-                if (source[index] === "}") {
-                    index++;
-                    return;
-                }
-                if (source[index++] !== ",") fail("MALFORMED_JSON", line);
-            }
-        }
-        if (source[index] === "[") {
-            index++;
-            whitespace();
-            if (source[index] === "]") {
-                index++;
-                return;
-            }
-            for (;;) {
-                value();
-                whitespace();
-                if (source[index] === "]") {
-                    index++;
-                    return;
-                }
-                if (source[index++] !== ",") fail("MALFORMED_JSON", line);
-            }
-        }
-        if (source[index] === '"') {
-            jsonString();
-            return;
-        }
-        const token = source
-            .slice(index)
-            .match(/^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/)?.[0];
-        if (!token) fail("MALFORMED_JSON", line);
-        index += token.length;
-    };
-    value();
-    whitespace();
-    if (index !== source.length) fail("MALFORMED_JSON", line);
+    }
+    return value;
 }
 
 function operation(state: InternalState, operationId: unknown, line: number, seq: number) {
@@ -602,7 +486,7 @@ function applyEntry(state: InternalState, fact: Fact, line: number) {
         const message = parseMessage(item.message, line, fact.seq);
         if (sourceId !== expectedIds[retainedIndex] || source?.type !== "message")
             fail("INVALID_REFERENCE", line, fact.seq);
-        if (!structurallyEqual(parseMessage(source.message, line, fact.seq), message))
+        if (!isDeepStrictEqual(parseMessage(source.message, line, fact.seq), message))
             fail("INVALID_REFERENCE", line, fact.seq);
         return message;
     });
@@ -656,7 +540,6 @@ function applyRecord(state: InternalState, fact: Fact, line: number) {
             inputThroughEntryId: inputEntryId,
         });
         state.operation = { kind: "run", operationId, inputEntryId, toolCalls: [], abortRequested: false };
-        state.records.set(fact.id, record);
         return;
     }
     if (type === "compactionStarted") {
@@ -695,7 +578,7 @@ function applyRecord(state: InternalState, fact: Fact, line: number) {
             (entryId) => state.entries.get(entryId)?.entry.type === "message",
         );
         const inputIndex = sourceIds.indexOf(inputThroughEntryId);
-        if (inputIndex < 0 || !structurallyEqual(partition, sourceIds.slice(0, inputIndex + 1)))
+        if (inputIndex < 0 || !isDeepStrictEqual(partition, sourceIds.slice(0, inputIndex + 1)))
             fail("INVALID_REFERENCE", line, fact.seq);
         const sourceDigestValue = String(record.sourceDigest);
         if (!DIGEST.test(sourceDigestValue)) fail("INVALID_FACT", line, fact.seq);
@@ -714,7 +597,6 @@ function applyRecord(state: InternalState, fact: Fact, line: number) {
             resultEntryId,
             abortRequested: false,
         };
-        state.records.set(fact.id, record);
         return;
     }
     if (type === "stepAttempt") {
@@ -751,7 +633,7 @@ function applyRecord(state: InternalState, fact: Fact, line: number) {
             fail("INVALID_TRANSITION", line, fact.seq);
         const snapshot = configuration(record.configurationSnapshot, line, fact.seq);
         const digest = String(record.configurationDigest);
-        if (!DIGEST.test(digest) || configurationDigest(snapshot) !== digest) fail("INVALID_FACT", line, fact.seq);
+        if (!DIGEST.test(digest) || canonicalDigest(snapshot) !== digest) fail("INVALID_FACT", line, fact.seq);
         const prior = state.steps.get(stepId) ?? [];
         const activeStep = state.operation.kind === "idle" ? undefined : state.operation.step;
         if (attempt === 1) {
@@ -812,7 +694,6 @@ function applyRecord(state: InternalState, fact: Fact, line: number) {
             configurationDigest: digest,
         };
         if (state.operation.kind !== "idle") state.operation.step = step;
-        state.records.set(fact.id, record);
         return;
     }
     if (type === "stepFailed") {
@@ -836,7 +717,6 @@ function applyRecord(state: InternalState, fact: Fact, line: number) {
         attempt.failed = true;
         if (state.operation.kind !== "idle" && state.operation.step?.attemptId === attemptId)
             state.operation.step.status = "failed";
-        state.records.set(fact.id, record);
         return;
     }
     if (type === "toolStarted") {
@@ -903,7 +783,6 @@ function applyRecord(state: InternalState, fact: Fact, line: number) {
         state.tools.set(fact.id, tool);
         state.toolPairs.add(pair);
         state.operation.toolCalls.push(tool);
-        state.records.set(fact.id, record);
         return;
     }
     if (type === "abortRequested") {
@@ -922,7 +801,6 @@ function applyRecord(state: InternalState, fact: Fact, line: number) {
         if (state.operation.kind === "idle" || state.operation.operationId !== key || state.operation.abortRequested)
             fail("INVALID_TRANSITION", line, fact.seq);
         state.operation.abortRequested = true;
-        state.records.set(fact.id, record);
         return;
     }
     if (type !== "operationFinished") fail("INVALID_FACT", line, fact.seq);
@@ -993,7 +871,6 @@ function applyRecord(state: InternalState, fact: Fact, line: number) {
     } else if (record.error !== undefined) fail("INVALID_FACT", line, fact.seq);
     found.finished = true;
     state.operation = { kind: "idle" };
-    state.records.set(fact.id, record);
 }
 
 function applyUsage(state: InternalState, fact: Fact, line: number) {
@@ -1109,18 +986,8 @@ export function reduceSession(bytes: Uint8Array): SessionState {
     }
     const lines = text.slice(0, -1).split("\n");
     if (!lines.length || !lines[0]) fail("MISSING_HEADER", 1);
-    const parse = (source: string, line: number) => {
-        if (!source) fail("BLANK_LINE", line);
-        if (source.endsWith("\r")) fail("CRLF_NOT_ALLOWED", line);
-        scanJson(source, line);
-        try {
-            return JSON.parse(source) as unknown;
-        } catch {
-            fail("MALFORMED_JSON", line);
-        }
-    };
-    const header = validateHeader(parse(lines[0], 1), 1);
-    let state: InternalState = {
+    const header = validateHeader(parseLine(lines[0], 1), 1);
+    const state: InternalState = {
         header,
         transcript: [],
         activeContext: [],
@@ -1131,7 +998,6 @@ export function reduceSession(bytes: Uint8Array): SessionState {
         ids: new Set(),
         reservedIds: new Map(),
         entries: new Map(),
-        records: new Map(),
         operations: new Map(),
         attempts: new Map(),
         steps: new Map(),
@@ -1141,13 +1007,11 @@ export function reduceSession(bytes: Uint8Array): SessionState {
     };
     for (let index = 1; index < lines.length; index++) {
         const line = index + 1;
-        const value = parse(lines[index], line);
+        const value = parseLine(lines[index], line);
         const transaction = Array.isArray(value) ? value : [value];
         if (!transaction.length) fail("EMPTY_TRANSACTION", line);
-        const next = clone(state);
-        for (const fact of transaction) applyFact(next, fact, line);
-        validateTranscript(next.transcript, line, next.nextSeq - 1);
-        state = next;
+        for (const fact of transaction) applyFact(state, fact, line);
+        validateTranscript(state.transcript, line, state.nextSeq - 1);
     }
     return {
         header: state.header,
@@ -1157,8 +1021,4 @@ export function reduceSession(bytes: Uint8Array): SessionState {
         operation: state.operation,
         repairedLength: state.repairedLength,
     };
-}
-
-export function encodeSession(value: string) {
-    return encoder.encode(value);
 }

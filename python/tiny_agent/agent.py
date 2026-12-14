@@ -1,5 +1,4 @@
 import asyncio
-import importlib.util
 import json
 import math
 import os
@@ -11,17 +10,19 @@ import time
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Callable
 from urllib.parse import urlsplit
+
+import certifi
 
 from .http import close_writer, read_http_response, remaining, wait_owned
 from .lifecycle import ExecutionLifecycle
 from .session import Session, environment_identity, uuid7
 from .session import facts as fact
-from .session.recovery import plan_recovery
-from .session.reducer import source_digest
+from .session.recovery import plan_recovery, synthetic_result
+from .session.reducer import SYNTHETIC_CONTENT, source_digest
 from .session.runtime import current_configuration, project_session, replay_declaration, runtime_configuration
-from .settings import DEFAULT_ENDPOINT, DEFAULT_MODEL, Settings
+from .settings import DEFAULT_ENDPOINT, Settings
 
 
 def chat_completions_url(endpoint: str | None = None) -> str:
@@ -189,14 +190,6 @@ TOOL_DEFINITIONS = [
 ]
 
 
-def _tls_context() -> ssl.SSLContext:
-    if importlib.util.find_spec("certifi") is None:
-        return ssl.create_default_context()
-    import certifi
-
-    return ssl.create_default_context(cafile=certifi.where())
-
-
 async def _post_json(url: str, payload: dict, headers: dict[str, str], timeout: float, cancelled: asyncio.Event | None = None) -> dict:
     async def request() -> dict:
         parsed = urlsplit(url)
@@ -205,7 +198,7 @@ async def _post_json(url: str, payload: dict, headers: dict[str, str], timeout: 
         deadline = time.monotonic() + timeout
         writer: asyncio.StreamWriter | None = None
         try:
-            context = _tls_context() if use_tls else None
+            context = ssl.create_default_context(cafile=certifi.where()) if use_tls else None
             reader, writer = await asyncio.wait_for(asyncio.open_connection(parsed.hostname, port, ssl=context), remaining(deadline))
             body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
             path = parsed.path or "/"
@@ -292,10 +285,6 @@ def json_object(text: object) -> dict | None:
     except json.JSONDecodeError:
         return None
     return value if isinstance(value, dict) else None
-
-
-def synthetic_result(result_id: str, assistant_id: str, index: int, call: dict, reason: str, content: str) -> dict:
-    return {"resultEntryId": result_id, "assistantEntryId": assistant_id, "toolIndex": index, "toolCallId": call["id"], "toolName": call["function"]["name"], "reason": reason, "content": content}
 
 
 async def execute_bash(command: str, cancelled: asyncio.Event, timeout: float | None = None) -> str:
@@ -507,7 +496,7 @@ async def wait_bg_exit(process: asyncio.subprocess.Process, meta: dict, log) -> 
         write_bg_meta(meta)
 
 
-async def execute_bg(args: dict[str, str], cancelled: asyncio.Event) -> str:
+async def execute_bg(args: dict[str, str]) -> str:
     action = args.get("action", "")
     if action == "start":
         command = args.get("command", "")
@@ -590,7 +579,7 @@ async def execute_bg(args: dict[str, str], cancelled: asyncio.Event) -> str:
 async def close_background_processes() -> None:
     for pid in list(BG_PROCESSES):
         with suppress(Exception):
-            await execute_bg({"action": "stop", "id": pid}, asyncio.Event())
+            await execute_bg({"action": "stop", "id": pid})
 
 
 def _required_string(value: object, name: str) -> str:
@@ -718,7 +707,7 @@ async def execute_tool(name: str, args: dict, cancelled: asyncio.Event | None = 
             raise ValueError("timeout must be a positive number of seconds")
         return await execute_bash(_required_string(args.get("command"), "command"), cancelled, float(timeout))
     if name == "bg":
-        return await execute_bg(args, cancelled)
+        return await execute_bg(args)
     result = await asyncio.to_thread(_execute_file_tool, name, args)
     if cancelled.is_set():
         raise InterruptedError("Operation aborted")
@@ -757,10 +746,6 @@ class Agent:
         prompt = f"You are tiny-agent, a concise coding agent in {ROOT}. Use only the tools provided in this request. If the available tools cannot complete the task, explain the missing capability instead of calling an unavailable tool. Follow the project instructions below. When a task matches an available skill, use its location only when a provided tool can read it.\n\nFor implementation tasks, inspect only what is needed, then make the changes and run focused tests. Do not keep researching the same uncertainty when a mature dependency or direct implementation is available.\nUse the provided tool descriptions to choose the right capability. Not every run enables file access, shell access, or file modification.\nPrefer completing a small working implementation over exhaustively researching every option. If repeated experiments fail, reconsider the approach instead of making another similar attempt.{project}\n\n<available_skills>\n{listing}\n</available_skills>"
         self.messages = [{"role": "system", "content": prompt}]
         self.configuration, self.configuration_digest = runtime_configuration(prompt, self.tools, Settings().tiny_model)
-
-    @property
-    def busy(self) -> bool:
-        return self.cancelled is not None
 
     def abort(self) -> None:
         active, cancelled = self.active, self.cancelled
@@ -829,8 +814,9 @@ class Agent:
         state = self.session.load()
         self.messages, self.usage = project_session(state, self.messages[0])
         self.latest_prompt_tokens = 0
-        usage_by_attempt = {raw_fact["attemptId"]: raw_fact["usage"] for raw_fact in self._facts() if raw_fact.get("kind") == "usage" and "attemptId" in raw_fact}
-        for raw_fact in reversed(self._facts()):
+        facts = self._facts()
+        usage_by_attempt = {raw_fact["attemptId"]: raw_fact["usage"] for raw_fact in facts if raw_fact.get("kind") == "usage" and "attemptId" in raw_fact}
+        for raw_fact in reversed(facts):
             entry = raw_fact.get("entry", {})
             # A later compaction replaced that context, so its size no longer applies.
             if raw_fact.get("kind") == "entry" and entry.get("type") == "compaction":
@@ -896,6 +882,14 @@ class Agent:
                 self._restore_projection()
                 continue
             raise RuntimeError(f"Unknown recovery action: {action['type']}")
+
+    def _skip_tool(self, step_id: str, answer_id: str, index: int, call: dict, reason: str) -> str:
+        result_id = uuid7()
+        result = synthetic_result(answer_id, index, call, reason)
+        entry = fact.synthetic_tool_result(step_id, {**result, "resultEntryId": result_id})
+        self.session.append(entry)
+        self.messages.append(entry["entry"]["message"])
+        return result_id
 
     def _append_synthetic_results(self, results: list[dict]) -> None:
         step_id = self.session.load()["operation"]["step"]["stepId"]
@@ -973,17 +967,16 @@ class Agent:
             if not aborted:
                 self.end()
                 raise
-            content = "Operation interrupted after execution status became unknown; the tool was not replayed."
         except Exception as error:
             aborted = self._is_aborted(operation_id, cancelled)
-            content = "Operation interrupted after execution status became unknown; the tool was not replayed." if aborted else f"Error: {error}"
+            content = f"Error: {error}"
 
         if not aborted:
             message = {"role": "tool", "content": content, "tool_call_id": call["id"]}
             outcome = "success" if ok else "error"
             aborted = self.session.append_if_active(operation_id, cancelled, fact.tool_result(result_id, step_id, started_id, name, message, outcome)) is None
         if aborted:
-            content = "Operation interrupted after execution status became unknown; the tool was not replayed."
+            content = SYNTHETIC_CONTENT["interrupted"]
             message = {"role": "tool", "content": content, "tool_call_id": call["id"]}
             self.session.append(fact.tool_result(result_id, step_id, started_id, name, message, "interrupted"))
             ok = False
@@ -1115,11 +1108,7 @@ class Agent:
                     self._finish(operation_id, "failed", error=error)
                     return "Model response was truncated."
                 for index, call in enumerate(calls):
-                    result = {"role": "tool", "content": "Error: Tool call arguments were truncated by the model token limit; the tool was not executed.", "tool_call_id": call["id"]}
-                    result_id = uuid7()
-                    self.session.append(fact.synthetic_tool_result(step_id, synthetic_result(result_id, answer_id, index, call, "truncated", result["content"])))
-                    self.messages.append(result)
-                    context_id = result_id
+                    self._skip_tool(step_id, answer_id, index, call, "truncated")
                 self._finish(operation_id, "completed", answer_id, "truncated")
                 return answer.get("content") or "Model response was truncated."
             if not calls:
@@ -1131,36 +1120,19 @@ class Agent:
                 self._finish(operation_id, "completed", answer_id, "normal")
                 return content
             for index, call in enumerate(calls):
-                aborted = False
                 name = call["function"]["name"]
                 args = json_object(call["function"].get("arguments"))
                 tool = next((item for item in self.tools if item["function"]["name"] == name), None)
                 if args is None or not tool:
                     reason = "invalidArguments" if args is None else "unknownTool"
-                    content = "Error: Tool arguments were invalid; the tool was not executed." if reason == "invalidArguments" else "Error: Unknown tool; the tool was not executed."
-                    result = {"role": "tool", "content": content, "tool_call_id": call["id"]}
-                    result_id = uuid7()
-                    self.session.append(fact.synthetic_tool_result(step_id, synthetic_result(result_id, answer_id, index, call, reason, content)))
-                else:
-                    result, result_id, aborted = await self._execute_durable_tool(
-                        operation_id,
-                        step_id,
-                        answer_id,
-                        index,
-                        call,
-                        tool,
-                        args,
-                    )
+                    context_id = self._skip_tool(step_id, answer_id, index, call, reason)
+                    continue
+                result, context_id, aborted = await self._execute_durable_tool(operation_id, step_id, answer_id, index, call, tool, args)
                 self.messages.append(result)
-                context_id = result_id
                 if not aborted:
                     continue
                 for pending_index, pending in enumerate(calls[index + 1 :], index + 1):
-                    skipped = {"role": "tool", "content": "Operation aborted before execution.", "tool_call_id": pending["id"]}
-                    skipped_id = uuid7()
-                    self.session.append(fact.synthetic_tool_result(step_id, synthetic_result(skipped_id, answer_id, pending_index, pending, "aborted", skipped["content"])))
-                    self.messages.append(skipped)
-                    context_id = skipped_id
+                    self._skip_tool(step_id, answer_id, pending_index, pending, "aborted")
                 self._finish(operation_id, "aborted")
                 return "Operation aborted."
 
@@ -1204,7 +1176,7 @@ class Agent:
                 result_id,
                 [item["id"] for item in compacted],
                 [item["id"] for item in retained],
-                source_digest(self._full_state(), input_through_id),
+                source_digest(durable_source),
             )
         )
         result = await self._continue_compaction(
@@ -1286,14 +1258,6 @@ class Agent:
             value = json.loads(raw)
             facts.extend(value if isinstance(value, list) else [value])
         return facts
-
-    def _full_state(self) -> dict:
-        # source_digest needs the reducer's entry index, which is intentionally private in the public projection.
-        state = {"entries": {}}
-        for raw_fact in self._facts():
-            if raw_fact.get("kind") == "entry":
-                state["entries"][raw_fact["id"]] = {"entry": raw_fact["entry"]}
-        return state
 
     def _message_facts(self, through_id: str | None = None) -> list[dict]:
         result = []

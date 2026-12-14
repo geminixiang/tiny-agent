@@ -276,7 +276,7 @@ async def load_mcp_tools(config: _McpConfig, cancelled: asyncio.Event | None = N
                 raise RuntimeError(f"Invalid MCP tool description: {remote_name}")
             if description and len(description.encode()) > MAX_DESCRIPTION_BYTES:
                 raise RuntimeError(f"MCP tool description exceeds 8KB: {remote_name}")
-            if _scan_mcp_header_declarations(schema) is None:
+            if not _valid_mcp_headers(schema):
                 continue
             name = _map_tool_name(config.alias, remote_name)
             if name in mapped_names:
@@ -373,24 +373,22 @@ _MCP_HEADER_TYPES = {"string", "integer", "boolean", "number"}
 _HEADER_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 
 
-def _scan_mcp_header_declarations(schema: dict) -> list[tuple[tuple[str, ...], str, str]] | None:
-    declarations: list[tuple[tuple[str, ...], str, str]] = []
+def _valid_mcp_headers(schema: dict) -> bool:
     names: set[str] = set()
 
-    def visit(node: object, path: tuple[str, ...], reachable: bool) -> bool:
+    def visit(node: object, reachable: bool) -> bool:
         if not isinstance(node, dict):
             return True
         if "x-mcp-header" in node:
             name = node["x-mcp-header"]
             value_type = node.get("type")
-            if not reachable or not path or not isinstance(name, str) or not name or not _HEADER_TOKEN.fullmatch(name) or value_type not in _MCP_HEADER_TYPES or name.lower() in names:
+            if not reachable or node is schema or not isinstance(name, str) or not name or not _HEADER_TOKEN.fullmatch(name) or value_type not in _MCP_HEADER_TYPES or name.lower() in names:
                 return False
             names.add(name.lower())
-            declarations.append((path, name, value_type))
         properties = node.get("properties")
         if isinstance(properties, dict):
-            for key, child in properties.items():
-                if not visit(child, (*path, key), reachable):
+            for child in properties.values():
+                if not visit(child, reachable):
                     return False
         for key in _NON_REACHABLE_SCHEMA_KEYS:
             child = node.get(key)
@@ -402,11 +400,11 @@ def _scan_mcp_header_declarations(schema: dict) -> list[tuple[tuple[str, ...], s
                 branches = list(child.values())
             else:
                 branches = [child]
-            if any(not visit(branch, (*path, f"<{key}>"), False) for branch in branches):
+            if any(not visit(branch, False) for branch in branches):
                 return False
         return True
 
-    return declarations if visit(schema, (), True) else None
+    return visit(schema, True)
 
 
 def _map_tool_name(alias: str, remote_name: str) -> str:
