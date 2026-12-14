@@ -97,8 +97,7 @@ async function limitBashOutput(output: string, complete = true) {
     const buffer = Buffer.from(output);
     let byteStart = Math.max(0, buffer.length - MAX_TOOL_OUTPUT);
     while (byteStart < buffer.length && (buffer[byteStart] & 0xc0) === 0x80) byteStart++;
-    let tailLines = buffer.subarray(byteStart).toString().split("\n");
-    if (tailLines.length > 2_000) tailLines = tailLines.slice(-2_000);
+    const tailLines = buffer.subarray(byteStart).toString().split("\n").slice(-2_000);
     const tail = tailLines.join("\n");
     const start = Math.max(1, lines.length - tailLines.length + 1);
     const path = resolve(root(), ".tiny-agent/tool-output", `${randomUUID()}.log`);
@@ -169,17 +168,15 @@ const bashTool: Tool = {
 function readLines(text: string, offset = 1, limit = 2_000) {
     if (!Number.isInteger(offset) || offset < 1) throw Error("offset must be an integer >= 1");
     if (!Number.isInteger(limit) || limit < 1) throw Error("limit must be an integer >= 1");
-    const lines = text === "" ? [] : text.replace(/\r\n/g, "\n").split("\n");
+    if (!text && offset === 1) return "";
+    const lines = text.replaceAll("\r\n", "\n").split("\n");
     if (lines.at(-1) === "") lines.pop();
-    if (!lines.length) {
-        if (offset === 1) return "";
-        throw Error(`Offset ${offset} is beyond end of file (0 lines total).`);
-    }
     if (offset > lines.length) throw Error(`Offset ${offset} is beyond end of file (${lines.length} lines total).`);
     const selected: string[] = [];
+    let size = 0;
     for (const line of lines.slice(offset - 1, offset - 1 + Math.min(limit, 2_000))) {
-        const next = selected.length ? `${selected.join("\n")}\n${line}` : line;
-        if (Buffer.byteLength(next) > MAX_TOOL_OUTPUT) break;
+        size += Buffer.byteLength(line) + (selected.length ? 1 : 0);
+        if (size > MAX_TOOL_OUTPUT) break;
         selected.push(line);
     }
     if (!selected.length)

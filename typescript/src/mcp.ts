@@ -181,11 +181,9 @@ function normalizeResult(result: {
 }
 
 function truncateUtf8(text: string, maxBytes: number) {
-    const bytes = Buffer.from(text);
-    if (bytes.length <= maxBytes) return text;
+    if (Buffer.byteLength(text) <= maxBytes) return text;
     const suffix = "\n\n[MCP result truncated to 50KB]";
-    const limit = maxBytes - Buffer.byteLength(suffix);
-    let end = limit;
-    while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
-    return bytes.subarray(0, end).toString() + suffix;
+    const prefix = Buffer.alloc(maxBytes - Buffer.byteLength(suffix));
+    const written = prefix.write(text);
+    return prefix.toString("utf8", 0, written) + suffix;
 }

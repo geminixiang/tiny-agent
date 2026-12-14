@@ -393,20 +393,13 @@ def append_bash_note(output: str, note: str) -> str:
 
 
 async def limit_bash_output(output: str, complete: bool, cancelled: asyncio.Event) -> str:
-    lines = output.split("\n")
-    if lines and lines[-1] == "":
-        lines.pop()
-    if len(lines) <= 2_000 and len(output.encode()) <= MAX_TOOL_OUTPUT:
-        return output
     encoded = output.encode()
-    byte_start = max(0, len(encoded) - MAX_TOOL_OUTPUT)
-    while byte_start < len(encoded) and encoded[byte_start] & 0xC0 == 0x80:
-        byte_start += 1
-    tail_lines = encoded[byte_start:].decode().split("\n")
-    if len(tail_lines) > 2_000:
-        tail_lines = tail_lines[-2_000:]
+    line_count = output.count("\n") + (not output.endswith("\n"))
+    if line_count <= 2_000 and len(encoded) <= MAX_TOOL_OUTPUT:
+        return output
+    tail_lines = encoded[-MAX_TOOL_OUTPUT:].decode(errors="ignore").split("\n")[-2_000:]
     tail = "\n".join(tail_lines)
-    start = max(1, len(lines) - len(tail_lines) + 1)
+    start = max(1, line_count - len(tail_lines) + 1)
 
     def store_output() -> Path:
         directory = ROOT / ".tiny-agent/tool-output"
@@ -421,10 +414,10 @@ async def limit_bash_output(output: str, complete: bool, cancelled: asyncio.Even
     if cancelled.is_set():
         raise InterruptedError("Operation aborted")
     label = "Full output" if complete else "Captured output; command exceeded the 10MB safety cap"
-    return f"{tail}\n\n[Showing lines {start}-{len(lines)} of {len(lines)}. {label}: {path}]"
+    return f"{tail}\n\n[Showing lines {start}-{line_count} of {line_count}. {label}: {path}]"
 
 
-BG_PROCESSES: dict[str, asyncio.subprocess.Process] = {}
+BG_PROCESSES: dict[str, asyncio.Task] = {}
 
 
 def bg_dir() -> Path:
@@ -485,15 +478,20 @@ def log_tail(path: Path, lines: int = 80) -> str:
     return "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-min(lines, 2_000) :])
 
 
-async def wait_bg_exit(process: asyncio.subprocess.Process, meta: dict, log) -> None:
-    code = await process.wait()
-    status = "stopped" if meta["id"] not in BG_PROCESSES else "exited"
-    BG_PROCESSES.pop(meta["id"], None)
-    log.write(f"\nexited: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\nexitCode: {code}\nsignal: \n")
-    log.close()
-    meta.update({"status": status, "exitCode": code, "signal": None, "exitedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
-    with suppress(Exception):
-        write_bg_meta(meta)
+async def wait_bg_exit(process: asyncio.subprocess.Process, meta: dict, log_path: Path) -> None:
+    assert process.stdout is not None
+    with log_path.open("wb") as log:
+        log.write(f"$ {meta['command']}\ncwd: {meta['cwd']}\npid: {meta['pid']}\nstarted: {meta['startedAt']}\n\n".encode())
+        log.flush()
+        while chunk := await process.stdout.read(65536):
+            log.write(chunk)
+            log.flush()
+        code = await process.wait()
+        exited = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        log.write(f"\nexited: {exited}\nexitCode: {code}\nsignal: \n".encode())
+    status = "exited" if BG_PROCESSES.pop(meta["id"], None) else "stopped"
+    meta.update(status=status, exitCode=code, signal=None, exitedAt=exited)
+    write_bg_meta(meta)
 
 
 async def execute_bg(args: dict[str, str]) -> str:
@@ -506,18 +504,6 @@ async def execute_bg(args: dict[str, str]) -> str:
         process = await asyncio.create_subprocess_shell(command, cwd=ROOT, executable="/bin/sh", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, start_new_session=True)
         pid = str(process.pid)
         _, log_path = bg_paths(pid)
-        log = log_path.open("w", encoding="utf-8")
-        started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        log.write(f"$ {command}\ncwd: {ROOT}\npid: {pid}\nstarted: {started}\n\n")
-        log.flush()
-
-        async def pump() -> None:
-            assert process.stdout
-            while chunk := await process.stdout.readline():
-                log.write(chunk.decode(errors="replace"))
-                log.flush()
-
-        asyncio.create_task(pump())
         meta = {
             "id": pid,
             "command": command,
@@ -525,21 +511,18 @@ async def execute_bg(args: dict[str, str]) -> str:
             "pid": process.pid,
             "pgid": process.pid,
             "ownerPid": os.getpid(),
-            "startedAt": started,
+            "startedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "processStartedAt": process_started_at(process.pid),
             "log": f".tiny-agent/bg/{pid}.log",
             "status": "running",
         }
-        BG_PROCESSES[pid] = process
         write_bg_meta(meta)
-        asyncio.create_task(wait_bg_exit(process, meta, log))
-        await asyncio.sleep(0.5)
-        status = current_bg_status(meta)
-        if status != "running":
-            with suppress(Exception):
-                meta = read_bg_meta(pid)
-            status = current_bg_status(meta)
-        return json.dumps({**meta, "status": status}) + (f"\n{log_tail(log_path)}" if status != "running" else "")
+        task = BG_PROCESSES[pid] = asyncio.create_task(wait_bg_exit(process, meta, log_path))
+        done, _ = await asyncio.wait([task], timeout=0.5)
+        if done:
+            task.result()
+            return json.dumps(meta) + "\n" + log_tail(log_path)
+        return json.dumps({**meta, "status": current_bg_status(meta)})
     if action == "list":
         status = args.get("status", "running")
         if status not in {"running", "exited", "stopped", "stale", "all"}:
@@ -620,19 +603,16 @@ def _resolve_path(requested_path: str) -> Path:
 
 
 def _read_lines(text: str, offset: int = 1, limit: int = 2_000) -> str:
-    lines = [] if text == "" else text.replace("\r\n", "\n").split("\n")
-    if lines and lines[-1] == "":
-        lines.pop()
-    if not lines:
-        if offset == 1:
-            return ""
-        raise ValueError(f"Offset {offset} is beyond end of file (0 lines total).")
+    if not text and offset == 1:
+        return ""
+    lines = text.replace("\r\n", "\n").removesuffix("\n").split("\n") if text else []
     if offset > len(lines):
         raise ValueError(f"Offset {offset} is beyond end of file ({len(lines)} lines total).")
     selected = []
+    size = 0
     for line in lines[offset - 1 : offset - 1 + min(limit, 2_000)]:
-        candidate = "\n".join([*selected, line])
-        if len(candidate.encode()) > MAX_TOOL_OUTPUT:
+        size += len(line.encode()) + bool(selected)
+        if size > MAX_TOOL_OUTPUT:
             break
         selected.append(line)
     if not selected:

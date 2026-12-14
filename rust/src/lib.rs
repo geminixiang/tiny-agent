@@ -2646,28 +2646,17 @@ fn kill_group(pid: u32) {
 }
 
 fn limit_output(output: &str, complete: bool, cwd: &str) -> String {
-    let out = output.to_string();
-    let mut lines: Vec<&str> = output.split("\n").collect();
-    if lines.last() == Some(&"") {
-        lines.pop();
+    let total = output.lines().count();
+    if total <= 2_000 && output.len() <= MAX_TOOL_OUTPUT {
+        return output.to_owned();
     }
-    if lines.len() <= 2_000 && output.len() <= MAX_TOOL_OUTPUT {
-        return out;
-    }
-    let bytes = output.as_bytes();
-    let mut byte_start = bytes.len().saturating_sub(MAX_TOOL_OUTPUT);
-    while byte_start < bytes.len() && (bytes[byte_start] & 0xc0) == 0x80 {
-        byte_start += 1;
-    }
-    let mut tail_lines: Vec<&str> = std::str::from_utf8(&bytes[byte_start..])
-        .map(|s| s.split("\n").collect())
-        .unwrap_or_default();
-    if tail_lines.len() > 2_000 {
-        tail_lines = tail_lines[tail_lines.len() - 2_000..].to_vec();
-    }
-    let tail = tail_lines.join("\n");
-    let total = lines.len();
-    let start = (total as i64 - tail_lines.len() as i64 + 1).max(1) as usize;
+    let byte_start = output.ceil_char_boundary(output.len().saturating_sub(MAX_TOOL_OUTPUT));
+    let bounded = &output[byte_start..];
+    let tail = match bounded.rmatch_indices('\n').nth(1999) {
+        Some((index, _)) => &bounded[index + 1..],
+        None => bounded,
+    };
+    let start = total.saturating_sub(tail.split('\n').count()) + 1;
     let dir = join_path(cwd, ".tiny-agent/tool-output");
     let _ = std::fs::create_dir_all(&dir);
     let path = join_path(&dir, &format!("{}.log", uuid7()));
@@ -2687,62 +2676,42 @@ fn read_lines(text: &str, offset: i64, limit: i64) -> Result<String, String> {
     if offset < 1 || limit < 1 {
         return Err("offset/limit must be integers >= 1".to_string());
     }
-    let normalized = text.replace("\r\n", "\n");
-    let mut lines: Vec<&str> = normalized.split("\n").collect();
-    if lines.last() == Some(&"") {
-        lines.pop();
+    if text.is_empty() && offset == 1 {
+        return Ok(String::new());
     }
-    if lines.is_empty() {
-        return if offset == 1 {
-            Ok(String::new())
-        } else {
-            Err(format!(
-                "Offset {} is beyond end of file (0 lines total).",
-                offset
-            ))
-        };
-    }
-    if offset as usize > lines.len() {
+    let total = text.lines().count();
+    if offset as usize > total {
         return Err(format!(
-            "Offset {} is beyond end of file ({} lines total).",
-            offset,
-            lines.len()
+            "Offset {offset} is beyond end of file ({total} lines total)."
         ));
     }
-    let mut selected: Vec<&str> = Vec::new();
-    let mut acc = 0usize;
-    let end = ((offset - 1) + limit.min(2_000)).min(lines.len() as i64) as usize;
-    for line in &lines[(offset - 1) as usize..end] {
-        let add = if selected.is_empty() {
-            line.len()
-        } else {
-            1 + line.len()
-        };
-        if acc + add > MAX_TOOL_OUTPUT {
+    let mut selected = Vec::new();
+    let mut size = 0;
+    for line in text
+        .lines()
+        .skip(offset as usize - 1)
+        .take(limit.min(2_000) as usize)
+    {
+        size += line.len() + usize::from(!selected.is_empty());
+        if size > MAX_TOOL_OUTPUT {
             break;
         }
-        acc += add;
         selected.push(line);
     }
     if selected.is_empty() {
         return Ok(format!(
-            "Line {} exceeds 50KB. Use bash with a byte-oriented command to inspect this line.",
-            offset
+            "Line {offset} exceeds 50KB. Use bash with a byte-oriented command to inspect this line."
         ));
     }
-    let last_offset = offset + selected.len() as i64 - 1;
-    let hint = if (last_offset as usize) < lines.len() {
-        format!(
-            "\n\n[Showing lines {}-{} of {}. Use offset={} to continue.]",
-            offset,
-            last_offset,
-            lines.len(),
-            last_offset + 1
-        )
-    } else {
-        String::new()
-    };
-    Ok(format!("{}{}", selected.join("\n"), hint))
+    let end = offset as usize + selected.len() - 1;
+    let mut result = selected.join("\n");
+    if end < total {
+        result.push_str(&format!(
+            "\n\n[Showing lines {offset}-{end} of {total}. Use offset={} to continue.]",
+            end + 1
+        ));
+    }
+    Ok(result)
 }
 
 fn apply_edit_file(path: &str, display_path: &str, edits: &[ToolEdit]) -> Result<String, String> {

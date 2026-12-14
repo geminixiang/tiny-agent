@@ -107,7 +107,7 @@ async def read_http_response(
 async def wait_owned(awaitable, cancelled: asyncio.Event | None):
     if cancelled is None:
         return await awaitable
-    owned = asyncio.create_task(awaitable)
+    owned = asyncio.ensure_future(awaitable)
     cancellation = asyncio.create_task(cancelled.wait())
     try:
         done, _ = await asyncio.wait((owned, cancellation), return_when=asyncio.FIRST_COMPLETED)

@@ -75,11 +75,19 @@ class TinyAgentTest(unittest.IsolatedAsyncioTestCase):
         failed = json.loads(failed_text.splitlines()[0])
         self.assertEqual(failed["status"], "exited")
         self.assertEqual(failed["exitCode"], 7)
-        self.assertIn("boom", failed_text)
+        self.assertIn("\nboom\n\nexited:", failed_text)
         self.assertEqual(json.loads(await tiny.execute_tool("bg", {"action": "list"})), [])
         exited = json.loads(await tiny.execute_tool("bg", {"action": "list", "status": "exited"}))
         self.assertIn(failed["id"], {meta["id"] for meta in exited})
         await tiny.close_background_processes()
+
+    async def test_bg_drains_long_unterminated_output_before_exit(self):
+        command = 'python3 -c \'print("測" * 30000, end="")\''
+        result = await tiny.execute_tool("bg", {"action": "start", "command": command})
+        meta = json.loads(result.splitlines()[0])
+        self.assertEqual(meta["status"], "exited")
+        self.assertIn("\n" + "測" * 30000 + "\nexited:", result)
+        self.assertTrue(result.endswith("exitCode: 0\nsignal: "))
 
     async def test_file_tools_do_not_block_event_loop(self):
         original = Path.read_bytes

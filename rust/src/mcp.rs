@@ -8,8 +8,8 @@ use std::time::Duration;
 use base64::Engine;
 use http::{HeaderName, HeaderValue};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, ClientCapabilities, ClientConfig, Implementation,
-    ProtocolVersion,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ClientConfig,
+    ContentBlock, Implementation, JsonObject, ProtocolVersion, Tool,
 };
 use rmcp::transport::{
     StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
@@ -37,24 +37,10 @@ pub struct McpTool {
 
 impl McpTool {
     pub fn execute(&self, arguments: Value, cancel: &Arc<AtomicBool>) -> Result<String, String> {
-        if !arguments.is_object() {
+        let Value::Object(arguments) = arguments else {
             return Err("MCP tool arguments must be a JSON object".into());
-        }
-        let result = self.client.call(&self.remote_name, arguments, cancel)?;
-        if result.get("resultType").and_then(Value::as_str) == Some("input_required") {
-            return Err(
-                "MCP tool requires additional user input; input_required is not supported".into(),
-            );
-        }
-        let normalized = normalize_result(&result)?;
-        if result
-            .get("isError")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            return Err(format!("MCP tool error: {normalized}"));
-        }
-        Ok(normalized)
+        };
+        self.client.call(&self.remote_name, arguments, cancel)
     }
 }
 
@@ -126,11 +112,11 @@ impl McpConfig {
 enum McpCommand {
     Call {
         name: String,
-        arguments: Value,
+        arguments: JsonObject,
         cancel: Arc<AtomicBool>,
-        reply: mpsc::Sender<Result<Value, String>>,
+        reply: mpsc::Sender<Result<String, String>>,
     },
-    Close(mpsc::Sender<()>),
+    Close,
 }
 
 struct McpClient {
@@ -143,9 +129,9 @@ impl McpClient {
     fn call(
         &self,
         name: &str,
-        arguments: Value,
+        arguments: JsonObject,
         cancel: &Arc<AtomicBool>,
-    ) -> Result<Value, String> {
+    ) -> Result<String, String> {
         if self.closed.load(Ordering::SeqCst) {
             return Err("MCP connection is closed".into());
         }
@@ -167,9 +153,7 @@ impl McpClient {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
-        let (reply, closed) = mpsc::channel();
-        let _ = self.commands.send(McpCommand::Close(reply));
-        let _ = closed.recv_timeout(Duration::from_secs(5));
+        let _ = self.commands.send(McpCommand::Close);
         if let Ok(mut handle) = self.thread.lock()
             && let Some(handle) = handle.take()
         {
@@ -409,34 +393,25 @@ pub fn load_mcp_tools(config: McpConfig) -> Result<LoadedMcp, String> {
     let mut mapped_names = HashSet::new();
     let mut tools = Vec::new();
     for remote in remotes {
-        let remote = remote
-            .as_object()
-            .ok_or("MCP tools/list returned a non-object tool")?;
-        let name = remote
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|n| !n.is_empty())
-            .ok_or("MCP tool name must not be empty")?;
+        let name = remote.name.as_ref();
+        if name.is_empty() {
+            return Err("MCP tool name must not be empty".into());
+        }
         if !remote_names.insert(name.to_string()) {
             return Err(format!("duplicate MCP tool name: {name}"));
         }
         if allowed.as_ref().is_some_and(|set| !set.contains(name)) {
             continue;
         }
-        let schema = remote
-            .get("inputSchema")
-            .filter(|s| s.is_object())
-            .cloned()
-            .ok_or_else(|| format!("MCP tool inputSchema must be an object: {name}"))?;
+        let schema = Value::Object(Arc::unwrap_or_clone(remote.input_schema));
         validate_schema(&schema, name)?;
         if !valid_mcp_headers(&schema) {
             continue;
         }
-        let description = match remote.get("description") {
-            None => format!("MCP tool {name} from {}.", config.alias),
-            Some(Value::String(v)) => v.clone(),
-            Some(_) => return Err(format!("MCP tool description must be a string: {name}")),
-        };
+        let description = remote
+            .description
+            .map(|v| v.into_owned())
+            .unwrap_or_else(|| format!("MCP tool {name} from {}.", config.alias));
         if description.len() > MAX_DESCRIPTION_BYTES {
             return Err(format!("MCP tool description exceeds 8KB: {name}"));
         }
@@ -476,13 +451,10 @@ pub fn load_mcp_tools(config: McpConfig) -> Result<LoadedMcp, String> {
 fn run_mcp_client(
     config: McpConfig,
     commands: mpsc::Receiver<McpCommand>,
-    started: mpsc::Sender<Result<(String, Vec<Value>), String>>,
+    started: mpsc::Sender<Result<(String, Vec<Tool>), String>>,
     closed: Arc<AtomicBool>,
 ) {
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(_) => {
             let _ = started.send(Err("Failed to start MCP runtime".into()));
@@ -523,10 +495,7 @@ fn run_mcp_client(
         let tools = service
             .list_all_tools()
             .await
-            .map_err(|_| "MCP request failed")?
-            .into_iter()
-            .map(|tool| serde_json::to_value(tool).map_err(|_| "Invalid MCP tool definition"))
-            .collect::<Result<Vec<_>, _>>()?;
+            .map_err(|_| "MCP request failed")?;
         Ok::<_, &'static str>((service, protocol, tools))
     });
     let (mut service, protocol, tools) = match connected {
@@ -536,50 +505,28 @@ fn run_mcp_client(
             return;
         }
     };
-    if started.send(Ok((protocol, tools))).is_err() {
-        let _ = runtime.block_on(service.close_with_timeout(Duration::from_secs(5)));
-        return;
-    }
-    while let Ok(command) = commands.recv() {
-        match command {
-            McpCommand::Call {
-                name,
-                arguments,
-                cancel,
-                reply,
-            } => {
-                let object = match arguments.as_object() {
-                    Some(object) => object.clone(),
-                    None => {
-                        let _ = reply.send(Err("MCP tool arguments must be a JSON object".into()));
-                        continue;
-                    }
-                };
-                let timeout = Duration::from_millis(config.call_timeout_ms);
-                let result = runtime.block_on(async {
+    if started.send(Ok((protocol, tools))).is_ok() {
+        while let Ok(McpCommand::Call {
+            name,
+            arguments,
+            cancel,
+            reply,
+        }) = commands.recv()
+        {
+            let timeout = Duration::from_millis(config.call_timeout_ms);
+            let result = runtime.block_on(async {
                     tokio::select! {
-                        result = service.call_tool_once(CallToolRequestParams::new(name).with_arguments(object)) => {
-                            result.map_err(|_| "MCP request failed".to_string()).and_then(|value| {
-                                match value {
-                                    CallToolResponse::Complete(value) => serde_json::to_value(value),
-                                    CallToolResponse::InputRequired(value) => serde_json::to_value(value),
-                                    CallToolResponse::Task(_) => return Err("Unsupported MCP tools/call result".into()),
-                                    _ => return Err("Unsupported MCP tools/call result".into()),
-                                }
-                                .map_err(|_| "Invalid MCP tools/call response".to_string())
-                            })
-                        }
+                        result = service.call_tool_once(CallToolRequestParams::new(name).with_arguments(arguments)) => match result {
+                            Ok(CallToolResponse::Complete(value)) => normalize_result(value),
+                            Ok(CallToolResponse::InputRequired(_)) => Err("MCP tool requires additional user input; input_required is not supported".into()),
+                            Ok(_) => Err("Unsupported MCP tools/call result".into()),
+                            Err(_) => Err("MCP request failed".into()),
+                        },
                         _ = wait_for_cancel(cancel, closed.clone()) => Err("Operation aborted".into()),
                         _ = tokio::time::sleep(timeout) => Err("MCP request timed out".into()),
                     }
                 });
-                let _ = reply.send(result);
-            }
-            McpCommand::Close(reply) => {
-                let _ = runtime.block_on(service.close_with_timeout(Duration::from_secs(5)));
-                let _ = reply.send(());
-                return;
-            }
+            let _ = reply.send(result);
         }
     }
     let _ = runtime.block_on(service.close_with_timeout(Duration::from_secs(5)));
@@ -669,75 +616,53 @@ pub fn display_tool_name(name: &str) -> String {
         })
         .unwrap_or_else(|| name.into())
 }
-fn normalize_result(result: &Value) -> Result<String, String> {
-    let result = result
-        .as_object()
-        .ok_or("MCP tool result must be an object")?;
+fn normalize_result(result: CallToolResult) -> Result<String, String> {
     let mut parts = Vec::new();
-    if let Some(value) = result.get("content") {
-        let content = value
-            .as_array()
-            .ok_or("MCP tool content must be an array")?;
-        for item in content {
-            let item = item
-                .as_object()
-                .ok_or("MCP tool content item must be an object")?;
-            let kind = item
-                .get("type")
-                .and_then(Value::as_str)
-                .ok_or("MCP tool content type must be a string")?;
-            match kind {
-                "text" => parts.push(
-                    item.get("text")
-                        .and_then(Value::as_str)
-                        .ok_or("MCP text content must contain string text")?
-                        .to_string(),
-                ),
-                "resource" => {
-                    let resource = item
-                        .get("resource")
-                        .and_then(Value::as_object)
-                        .ok_or("MCP resource content must contain an object resource")?;
-                    if resource.contains_key("blob") {
-                        return Err("Unsupported MCP content type: resource".into());
-                    }
-                    let text = resource
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .ok_or("Unsupported MCP content type: resource")?;
-                    let source = resource
-                        .get("uri")
-                        .and_then(Value::as_str)
-                        .map(|uri| format!("Resource: {uri}\n"))
-                        .unwrap_or_default();
-                    parts.push(format!("{source}{text}"));
-                }
-                _ => return Err(format!("Unsupported MCP content type: {kind}")),
+    for item in result.content {
+        match item {
+            ContentBlock::Text(block) => parts.push(block.text),
+            ContentBlock::Resource(block) => {
+                let resource = serde_json::to_value(block.resource).map_err(|e| e.to_string())?;
+                parts.push(resource_text(&resource)?);
+            }
+            other => {
+                let value = serde_json::to_value(other).map_err(|e| e.to_string())?;
+                let kind = value["type"].as_str().unwrap_or("unknown");
+                return Err(format!("Unsupported MCP content type: {kind}"));
             }
         }
     }
-    if let Some(v) = result.get("structuredContent") {
-        parts.push(format!(
-            "Structured content:\n{}",
-            serde_json::to_string(v).map_err(|e| e.to_string())?
-        ));
+    if let Some(value) = result.structured_content {
+        parts.push(format!("Structured content:\n{value}"));
     }
     let text = if parts.is_empty() {
         "(no output)".into()
     } else {
-        parts.join("\n\n")
+        truncate_utf8(&parts.join("\n\n"))
     };
-    Ok(truncate_utf8(&text))
+    if result.is_error == Some(true) {
+        return Err(format!("MCP tool error: {text}"));
+    }
+    Ok(text)
 }
+
+fn resource_text(resource: &Value) -> Result<String, String> {
+    let text = resource["text"]
+        .as_str()
+        .filter(|_| resource.get("blob").is_none())
+        .ok_or("Unsupported MCP content type: resource")?;
+    Ok(match resource["uri"].as_str() {
+        Some(uri) => format!("Resource: {uri}\n{text}"),
+        None => text.to_owned(),
+    })
+}
+
 fn truncate_utf8(text: &str) -> String {
     if text.len() <= MAX_RESULT_BYTES {
         return text.into();
     }
     let suffix = "\n\n[MCP result truncated to 50KB]";
-    let mut end = MAX_RESULT_BYTES - suffix.len();
-    while !text.is_char_boundary(end) {
-        end -= 1
-    }
+    let end = text.floor_char_boundary(MAX_RESULT_BYTES - suffix.len());
     format!("{}{suffix}", &text[..end])
 }
 
@@ -747,18 +672,33 @@ mod tests {
     use serde_json::json;
     #[test]
     fn resource_normalization_rejects_blob_and_allows_missing_uri() {
+        assert_eq!(resource_text(&json!({"text":"body"})).unwrap(), "body");
         assert_eq!(
-            normalize_result(&json!({"content":[{"type":"resource","resource":{"text":"body"}}]}))
-                .unwrap(),
-            "body"
-        );
-        assert_eq!(
-            normalize_result(
-                &json!({"content":[{"type":"resource","resource":{"text":"body","blob":"AA=="}}]})
-            )
-            .unwrap_err(),
+            resource_text(&json!({"text":"body","blob":"AA=="})).unwrap_err(),
             "Unsupported MCP content type: resource"
         );
+    }
+
+    #[test]
+    fn sdk_results_preserve_errors_structured_null_and_utf8_limits() {
+        let result: CallToolResult = serde_json::from_value(json!({
+            "content":[{"type":"text","text":"first"},{"type":"text","text":"second"}],
+            "structuredContent":null
+        }))
+        .unwrap();
+        assert_eq!(
+            normalize_result(result).unwrap(),
+            "first\n\nsecond\n\nStructured content:\nnull"
+        );
+        let error = CallToolResult::error(vec![ContentBlock::text("failed")]);
+        assert_eq!(
+            normalize_result(error).unwrap_err(),
+            "MCP tool error: failed"
+        );
+        let result = CallToolResult::success(vec![ContentBlock::text("測".repeat(20000))]);
+        let text = normalize_result(result).unwrap();
+        assert!(text.len() <= MAX_RESULT_BYTES);
+        assert!(text.ends_with("[MCP result truncated to 50KB]"));
     }
 
     #[test]

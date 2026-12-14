@@ -23,6 +23,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -553,40 +554,34 @@ func optionalToolNumber(args map[string]any, name string, fallback float64) (flo
 }
 
 func readToolLines(text string, offset, limit int) (string, error) {
-	lines := []string{}
-	if text != "" {
-		lines = strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
-		if lines[len(lines)-1] == "" {
-			lines = lines[:len(lines)-1]
+	if text == "" && offset == 1 {
+		return "", nil
+	}
+	limit = min(limit, 2000)
+	selected := make([]string, 0, limit)
+	total, size := 0, 0
+	for line := range strings.Lines(text) {
+		total++
+		if total < offset || len(selected) == limit || size > maxToolOutput {
+			continue
+		}
+		line = strings.TrimSuffix(strings.TrimSuffix(line, "\r\n"), "\n")
+		size += len(line)
+		if size <= maxToolOutput {
+			selected = append(selected, line)
+			size++
 		}
 	}
-	if len(lines) == 0 {
-		if offset == 1 {
-			return "", nil
-		}
-		return "", fmt.Errorf("Offset %d is beyond end of file (0 lines total).", offset)
-	}
-	if offset > len(lines) {
-		return "", fmt.Errorf("Offset %d is beyond end of file (%d lines total).", offset, len(lines))
-	}
-	selected := make([]string, 0, min(limit, 2000))
-	for _, line := range lines[offset-1 : min(len(lines), offset-1+min(limit, 2000))] {
-		next := line
-		if len(selected) > 0 {
-			next = strings.Join(selected, "\n") + "\n" + line
-		}
-		if len([]byte(next)) > maxToolOutput {
-			break
-		}
-		selected = append(selected, line)
+	if offset > total {
+		return "", fmt.Errorf("Offset %d is beyond end of file (%d lines total).", offset, total)
 	}
 	if len(selected) == 0 {
 		return fmt.Sprintf("Line %d exceeds 50KB. Use bash with a byte-oriented command to inspect this line.", offset), nil
 	}
 	end := offset + len(selected) - 1
 	result := strings.Join(selected, "\n")
-	if end < len(lines) {
-		result += fmt.Sprintf("\n\n[Showing lines %d-%d of %d. Use offset=%d to continue.]", offset, end, len(lines), end+1)
+	if end < total {
+		result += fmt.Sprintf("\n\n[Showing lines %d-%d of %d. Use offset=%d to continue.]", offset, end, total, end+1)
 	}
 	return result, nil
 }
@@ -877,37 +872,31 @@ func appendBashNote(output, note string) string {
 }
 
 func limitBashOutput(output string, complete bool) (string, error) {
-	lines := strings.Split(output, "\n")
-	if len(lines) > 0 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
-	}
-	if len(lines) <= 2000 && len([]byte(output)) <= maxToolOutput {
+	total := strings.Count(strings.TrimSuffix(output, "\n"), "\n") + 1
+	if total <= 2000 && len(output) <= maxToolOutput {
 		return output, nil
 	}
-	buffer := []byte(output)
-	byteStart := max(0, len(buffer)-maxToolOutput)
-	for byteStart < len(buffer) && buffer[byteStart]&0xc0 == 0x80 {
+	byteStart := max(0, len(output)-maxToolOutput)
+	for byteStart < len(output) && !utf8.RuneStart(output[byteStart]) {
 		byteStart++
 	}
-	tailLines := strings.Split(string(buffer[byteStart:]), "\n")
-	if len(tailLines) > 2000 {
-		tailLines = tailLines[len(tailLines)-2000:]
-	}
+	lines := strings.Split(output[byteStart:], "\n")
+	tailLines := lines[max(0, len(lines)-2000):]
 	tail := strings.Join(tailLines, "\n")
-	start := max(1, len(lines)-len(tailLines)+1)
+	start := max(1, total-len(tailLines)+1)
 	dir := filepath.Join(cwd, ".tiny-agent", "tool-output")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
 	path := filepath.Join(dir, uuid7(time.Now())) + ".log"
-	if err := os.WriteFile(path, buffer, 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(output), 0o644); err != nil {
 		return "", err
 	}
 	label := "Full output"
 	if !complete {
 		label = "Captured output; command exceeded the 10MB safety cap"
 	}
-	return fmt.Sprintf("%s\n\n[Showing lines %d-%d of %d. %s: %s]", tail, start, len(lines), len(lines), label, path), nil
+	return fmt.Sprintf("%s\n\n[Showing lines %d-%d of %d. %s: %s]", tail, start, total, total, label, path), nil
 }
 
 func uuid7(now time.Time) string {

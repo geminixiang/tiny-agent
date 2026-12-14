@@ -5,7 +5,6 @@ import math
 import re
 import time
 from collections.abc import Mapping
-from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -16,6 +15,7 @@ from mcp import types as mcp_types
 from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
 
+from .http import wait_owned
 from .settings import Settings
 
 MAX_RESULT_BYTES = 50 * 1024
@@ -42,13 +42,8 @@ class LoadedMcpTools:
 
 
 def split_names(values: list[str] | None) -> list[str]:
-    aliases: list[str] = []
-    for value in values or []:
-        for item in value.split(","):
-            alias = item.strip()
-            if alias and alias not in aliases:
-                aliases.append(alias)
-    return aliases
+    names = (item.strip() for value in values or [] for item in value.split(","))
+    return list(dict.fromkeys(name for name in names if name))
 
 
 def load_mcp_configs(aliases: list[str], env: Mapping[str, str] | None = None) -> list[_McpConfig]:
@@ -60,8 +55,6 @@ def load_mcp_configs(aliases: list[str], env: Mapping[str, str] | None = None) -
     if not configured_path:
         raise ValueError("TINY_MCP_CONFIG must be set to use --mcp")
     path = Path(configured_path).resolve()
-    if not path.is_file():
-        raise ValueError("Failed to load MCP catalog: file is missing, unreadable, or invalid JSON")
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except OSError, json.JSONDecodeError:
@@ -169,29 +162,17 @@ def _remaining_timeout_ms(deadline: float) -> float:
 
 
 async def _await_sdk(awaitable, cancelled: asyncio.Event | None, timeout_ms: float):
-    current = asyncio.current_task()
-
-    async def cancel_when_requested() -> None:
-        await cancelled.wait()
-        if current is not None:
-            current.cancel()
-
-    abort = asyncio.create_task(cancel_when_requested()) if cancelled is not None else None
     try:
         async with asyncio.timeout(timeout_ms / 1000):
-            return await awaitable
+            return await wait_owned(awaitable, cancelled)
     except TimeoutError:
         raise TimeoutError("MCP request timed out") from None
-    except asyncio.CancelledError:
+    except InterruptedError as error:
         if cancelled is not None and cancelled.is_set():
             raise InterruptedError("Operation aborted") from None
-        raise
+        raise RuntimeError("MCP request failed") from error
     except Exception as error:
         raise RuntimeError("MCP request failed") from error
-    finally:
-        if abort is not None:
-            abort.cancel()
-            await asyncio.gather(abort, return_exceptions=True)
 
 
 async def load_mcp_tools(config: _McpConfig, cancelled: asyncio.Event | None = None, startup_timeout_ms: float = 10_000) -> LoadedMcpTools:
@@ -201,16 +182,14 @@ async def load_mcp_tools(config: _McpConfig, cancelled: asyncio.Event | None = N
 
     async def own_client() -> None:
         try:
-            async with AsyncExitStack() as stack:
-                http_client = await stack.enter_async_context(httpx2.AsyncClient(headers=config.headers or {}))
-                transport = streamable_http_client(config.url, http_client=http_client)
-                client = Client(
-                    transport,
-                    mode="auto",
+            async with (
+                httpx2.AsyncClient(headers=config.headers or {}) as http_client,
+                Client(
+                    streamable_http_client(config.url, http_client=http_client),
                     read_timeout_seconds=startup_timeout_ms / 1000,
                     client_info=mcp_types.Implementation(name="tiny-agent", version="0.1.0"),
-                )
-                await stack.enter_async_context(client)
+                ) as client,
+            ):
                 ready.set_result(client)
                 await stop.wait()
         except BaseException as error:
@@ -231,21 +210,18 @@ async def load_mcp_tools(config: _McpConfig, cancelled: asyncio.Event | None = N
             owner.cancel()
         stop.set()
         await asyncio.gather(owner, return_exceptions=True)
-        if starting and ready.done():
-            try:
-                ready.exception()
-            except asyncio.CancelledError:
-                pass
+        if starting and ready.done() and not ready.cancelled():
+            ready.exception()
 
     try:
         client = await _await_sdk(asyncio.shield(ready), cancelled, startup_timeout_ms)
         deadline = time.monotonic() + startup_timeout_ms / 1000
-        remote_tools: list[dict] = []
+        remote_tools: list[mcp_types.Tool] = []
         cursor: str | None = None
         seen_cursors: set[str] = set()
         while True:
             listed = await _await_sdk(client.list_tools(cursor=cursor, cache_mode="reload"), cancelled, _remaining_timeout_ms(deadline))
-            remote_tools.extend(tool.model_dump(by_alias=True, exclude_none=True) for tool in listed.tools)
+            remote_tools.extend(listed.tools)
             if len(remote_tools) > MAX_TOOLS:
                 raise RuntimeError(f"MCP server returned more than {MAX_TOOLS} tools")
             cursor = listed.next_cursor
@@ -259,21 +235,15 @@ async def load_mcp_tools(config: _McpConfig, cancelled: asyncio.Event | None = N
         tools = []
         allowed = set(config.allowed_tools) if config.allowed_tools is not None else None
         for remote in remote_tools:
-            remote_name = remote.get("name")
-            if not isinstance(remote_name, str):
-                raise RuntimeError("Invalid MCP tool definition")
+            remote_name = remote.name
             if remote_name in remote_names:
                 raise RuntimeError(f"duplicate MCP tool name: {remote_name}")
             remote_names.add(remote_name)
             if allowed is not None and remote_name not in allowed:
                 continue
-            schema = remote.get("inputSchema")
-            if not isinstance(schema, dict):
-                raise RuntimeError(f"Invalid MCP tool schema: {remote_name}")
+            schema = remote.input_schema
             _validate_schema(schema, remote_name)
-            description = remote.get("description")
-            if description is not None and not isinstance(description, str):
-                raise RuntimeError(f"Invalid MCP tool description: {remote_name}")
+            description = remote.description
             if description and len(description.encode()) > MAX_DESCRIPTION_BYTES:
                 raise RuntimeError(f"MCP tool description exceeds 8KB: {remote_name}")
             if not _valid_mcp_headers(schema):
@@ -293,11 +263,10 @@ async def load_mcp_tools(config: _McpConfig, cancelled: asyncio.Event | None = N
                     call_cancelled,
                     config.call_timeout_ms,
                 )
-                value = result.model_dump(by_alias=True, exclude_none=True)
-                if value.get("resultType") == "input_required":
+                if result.result_type == "input_required":
                     raise RuntimeError("MCP tool requires additional user input; input_required is not supported")
-                normalized = _normalize_result(value)
-                if value.get("isError"):
+                normalized = _normalize_result(result.model_dump(by_alias=True, exclude_none=True))
+                if result.is_error:
                     raise RuntimeError(f"MCP tool error: {normalized}")
                 return normalized
 
@@ -345,7 +314,7 @@ def _json_depth(value: object) -> int:
 
 
 def _encode_name(value: str) -> str:
-    return base64.urlsafe_b64encode(value.encode()).decode().rstrip("=")
+    return base64.urlsafe_b64encode(value.encode(), padded=False).decode()
 
 
 _NON_REACHABLE_SCHEMA_KEYS = (
@@ -420,7 +389,7 @@ def display_tool_name(name: str) -> str:
     match = re.fullmatch(r"mcp__([A-Za-z0-9_-]+)__([A-Za-z0-9_-]+)", name)
     if not match:
         return name
-    decode = lambda value: base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)).decode(errors="replace")
+    decode = lambda value: base64.urlsafe_b64decode(value).decode(errors="replace")
     return f"mcp:{decode(match.group(1))}/{decode(match.group(2))}"
 
 
@@ -431,19 +400,15 @@ def _normalize_result(result: dict) -> str:
     parts: list[str] = []
     unsupported: list[object] = []
     for item in content:
-        if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
-            parts.append(item["text"])
-            continue
-        resource = item.get("resource") if isinstance(item, dict) and item.get("type") == "resource" else None
-        if isinstance(resource, dict) and isinstance(resource.get("text"), str) and "blob" not in resource:
-            uri = resource.get("uri")
-            if uri is None:
-                parts.append(resource["text"])
-                continue
-            if isinstance(uri, str):
-                parts.append(f"Resource: {uri}\n{resource['text']}")
-                continue
-        unsupported.append(item.get("type") if isinstance(item, dict) else "unknown")
+        match item:
+            case {"type": "text", "text": str(text)}:
+                parts.append(text)
+            case {"type": "resource", "resource": {"text": str(text)} as resource} if "blob" not in resource and resource.get("uri") is None:
+                parts.append(text)
+            case {"type": "resource", "resource": {"text": str(text), "uri": str(uri)} as resource} if "blob" not in resource:
+                parts.append(f"Resource: {uri}\n{text}")
+            case _:
+                unsupported.append(item.get("type") if isinstance(item, dict) else "unknown")
     if unsupported:
         raise RuntimeError(f"Unsupported MCP content type: {', '.join(str(item) for item in unsupported)}")
     if "structuredContent" in result:
