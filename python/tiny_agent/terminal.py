@@ -1,15 +1,24 @@
 import asyncio
+import base64
+import hashlib
 import os
 import re
 import select
 import shutil
 import sys
 import termios
+import time
 import tty
 import unicodedata
 from typing import Awaitable, Callable
 
 from .agent import Agent
+
+
+def program_resume_report(token: str, pid: int, at: int, argv: list[str] | None = None) -> str:
+    record = "argv=" + ",".join(base64.b64encode(arg.encode()).decode() for arg in argv) if argv is not None else "clear=1"
+    body = f"pid={pid}:time={at}:{record}"
+    return f"\x1b]7577;{body}:mac={hashlib.sha256(f'{body}:{token}'.encode()).hexdigest()}\x1b\\"
 
 
 def complete_utf8(data: bytearray) -> bool:
@@ -136,6 +145,10 @@ class Terminal:
     def report_status(self, state: str) -> None:
         if self.tty:
             print(f"\x1b]7501;state={state}:app=tiny-agent\x1b\\", end="", flush=True)
+
+    def report_resume(self, token: str | None, argv: list[str] | None = None) -> None:
+        if self.tty and token:
+            print(program_resume_report(token, os.getpid(), int(time.time()), argv), end="", flush=True)
 
     async def run(self, agent: Agent, operation: Callable[[], Awaitable[str]]) -> str:
         task = asyncio.create_task(operation())

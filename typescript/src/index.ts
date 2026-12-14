@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { ENDPOINT, MODEL, chatCompletionsUrl, requireOpenRouterApiKey } from "./env.js";
@@ -98,7 +99,23 @@ function when<T extends object>(condition: unknown, value: T): T | Record<string
 function formatTokens(n: number) { return n < 1e3 ? `${n}` : n < 1e4 ? `${(n / 1e3).toFixed(1)}k` : n < 1e6 ? `${Math.round(n / 1e3)}k` : n < 1e7 ? `${(n / 1e6).toFixed(1)}M` : `${Math.round(n / 1e6)}M`; }
 
 // prettier-ignore
-export function formatUsage({ input, output, cacheRead, cacheWrite, cacheHitRate }: Usage) { return [`↑${formatTokens(input)}`, `↓${formatTokens(output)}`, cacheRead && `R${formatTokens(cacheRead)}`, cacheWrite && `W${formatTokens(cacheWrite)}`, (cacheRead > 0 || cacheWrite > 0) && cacheHitRate !== undefined && `CH${cacheHitRate.toFixed(1)}%`].filter(Boolean).join(" "); }
+export function programResumeReport(token: string, pid: number, time: number, argv?: string[]) {
+    const record = argv ? `argv=${argv.map((arg) => Buffer.from(arg).toString("base64")).join(",")}` : "clear=1";
+    const body = `pid=${pid}:time=${time}:${record}`;
+    return `\x1b]7577;${body}:mac=${createHash("sha256").update(`${body}:${token}`).digest("hex")}\x1b\\`;
+}
+
+export function formatUsage({ input, output, cacheRead, cacheWrite, cacheHitRate }: Usage) {
+    return [
+        `↑${formatTokens(input)}`,
+        `↓${formatTokens(output)}`,
+        cacheRead && `R${formatTokens(cacheRead)}`,
+        cacheWrite && `W${formatTokens(cacheWrite)}`,
+        (cacheRead > 0 || cacheWrite > 0) && cacheHitRate !== undefined && `CH${cacheHitRate.toFixed(1)}%`,
+    ]
+        .filter(Boolean)
+        .join(" ");
+}
 
 async function findSkillFiles(dir: string): Promise<string[]> {
     const out: string[] = [];

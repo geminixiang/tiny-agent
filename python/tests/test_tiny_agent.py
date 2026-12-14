@@ -1197,6 +1197,18 @@ class TinyAgentTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tiny.format_usage({"input": 1200, "output": 30, "cacheRead": 500, "cacheWrite": 100, "cacheHitRate": 27.777}), "↑1.2k ↓30 R500 W100 CH27.8%")
         self.assertEqual(tiny.format_tool_event({"phase": "start", "name": "read", "args": {"path": "README.md"}}), "◆ read README.md")
 
+    def test_program_resume_report_matches_specification(self):
+        from tiny_agent.terminal import program_resume_report
+
+        self.assertEqual(
+            program_resume_report("dummy-token-replace-me", 90412, 1795543200, ["resume-wrap", "ssh", "devbox"]),
+            "\x1b]7577;pid=90412:time=1795543200:argv=cmVzdW1lLXdyYXA=,c3No,ZGV2Ym94:mac=e76149d0ba54a83570ffab0583867dacdfa23928ba9d18604f0badea88b62b65\x1b\\",
+        )
+        self.assertEqual(
+            program_resume_report("dummy-token-replace-me", 74877, 1795543200),
+            "\x1b]7577;pid=74877:time=1795543200:clear=1:mac=c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93\x1b\\",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

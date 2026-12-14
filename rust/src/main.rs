@@ -292,7 +292,7 @@ fn print_help() {
     );
 }
 
-fn run_cli(args: Vec<String>) -> Result<i32, String> {
+fn run_cli(args: Vec<String>, resume_token: Option<String>) -> Result<i32, String> {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         print_help();
         return Ok(0);
@@ -483,6 +483,24 @@ fn run_cli(args: Vec<String>) -> Result<i32, String> {
 
     out.print("Esc aborts the active operation; Ctrl+C exits.\n/compact  /skill:name  /exit\n");
     term.report_status("idle");
+    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut resume_argv = vec![
+        executable.to_string_lossy().to_string(),
+        "--session".to_string(),
+        session_id.clone(),
+        "--cwd".to_string(),
+        cwd.clone(),
+    ];
+    for (flag, values) in [
+        ("--plugin", &parsed.plugins),
+        ("--mcp", &parsed.mcp),
+        ("--skill", &parsed.extras),
+    ] {
+        for value in values {
+            resume_argv.extend([flag.to_string(), value.clone()]);
+        }
+    }
+    term.report_resume(resume_token.as_deref(), Some(&resume_argv));
     loop {
         let input = match term.read_line("\x1b[32m›\x1b[0m ") {
             Ok(line) => line,
@@ -541,7 +559,11 @@ fn run_cli(args: Vec<String>) -> Result<i32, String> {
             )
             .map_err(term_err_to_string)
         };
-        let answer = answer?;
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(error) if error.is_empty() => break,
+            Err(error) => return Err(error),
+        };
         let usage = agent.lock().unwrap().usage;
         out.print(&format!(
             "\x1b[36m{}\x1b[0m\n\x1b[2m{}\x1b[0m\n",
@@ -549,13 +571,16 @@ fn run_cli(args: Vec<String>) -> Result<i32, String> {
             format_usage(usage)
         ));
     }
+    term.report_resume(resume_token.as_deref(), None);
     resume_line(&out, &session_id);
     Ok(0)
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match run_cli(args) {
+    let resume_token = std::env::var("OSC7577_TOKEN").ok();
+    unsafe { std::env::remove_var("OSC7577_TOKEN") };
+    match run_cli(args, resume_token) {
         Ok(code) => std::process::exit(code),
         Err(e) => {
             if !e.is_empty() {

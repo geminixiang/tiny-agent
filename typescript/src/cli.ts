@@ -22,6 +22,7 @@ import {
     type SessionStore,
     builtInPlugins,
     closeBackgroundProcesses,
+    programResumeReport,
 } from "./index.js";
 import { loadMcpConfigs } from "./mcp-config.js";
 import { loadMcpTools, type LoadedMcpTools } from "./mcp.js";
@@ -78,6 +79,8 @@ async function changeCwd(cwd: string | undefined) {
 
 async function main() {
     const { sessionId, cwd, extras, json, plugins, mcp, oneShot } = parseCLIArgs();
+    const resumeToken = process.env.OSC7577_TOKEN;
+    delete process.env.OSC7577_TOKEN;
     await changeCwd(cwd);
     if (json && !oneShot) throw Error("--json requires a one-shot prompt.");
     structuredOutput = json;
@@ -261,8 +264,24 @@ async function main() {
         await close();
         return;
     }
+    const reportResume = (argv?: string[]) => {
+        if (!resumeToken || !process.stdin.isTTY) return;
+        process.stdout.write(programResumeReport(resumeToken, process.pid, Math.floor(Date.now() / 1000), argv));
+    };
     console.log("Esc aborts the active operation; Ctrl+C exits.\n/compact  /skill:name  /exit");
     reportStatus("idle");
+    reportResume([
+        process.execPath,
+        ...process.execArgv,
+        process.argv[1],
+        "--session",
+        session.id,
+        "--cwd",
+        process.cwd(),
+        ...plugins.flatMap((name) => ["--plugin", name]),
+        ...mcp.flatMap((alias) => ["--mcp", alias]),
+        ...extras.flatMap((skill) => ["--skill", skill]),
+    ]);
     while (true) {
         const input = (await ask("\x1b[32m›\x1b[0m ")).trim();
         if (!input) continue;
@@ -292,6 +311,7 @@ async function main() {
         console.log(`\x1b[36m${answer}\x1b[0m`);
         console.log(`\x1b[2m${formatUsage(agent.usage)}\x1b[0m`);
     }
+    reportResume();
     await close();
 }
 

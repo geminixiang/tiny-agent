@@ -2698,3 +2698,15 @@ test("runs tool calls and compacts through mocked OpenRouter", async () => {
     assert.equal(requests.length, 2);
     await session.close();
 });
+
+test("program resume reports match the OSC 7577 specification examples", async () => {
+    const { programResumeReport } = await import("../src/index.js");
+    assert.equal(
+        programResumeReport("dummy-token-replace-me", 90412, 1795543200, ["resume-wrap", "ssh", "devbox"]),
+        "\x1b]7577;pid=90412:time=1795543200:argv=cmVzdW1lLXdyYXA=,c3No,ZGV2Ym94:mac=e76149d0ba54a83570ffab0583867dacdfa23928ba9d18604f0badea88b62b65\x1b\\",
+    );
+    assert.equal(
+        programResumeReport("dummy-token-replace-me", 74877, 1795543200),
+        "\x1b]7577;pid=74877:time=1795543200:clear=1:mac=c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93\x1b\\",
+    );
+});

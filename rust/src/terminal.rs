@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
 
 use unicode_width::UnicodeWidthChar;
 
@@ -22,6 +24,22 @@ const ARROW_TIMEOUT: Duration = Duration::from_millis(20);
 /// Display width in terminal cells: combining/format characters count 0 and
 /// fullwidth (CJK) characters count 2, matching `x/term` and Node readline's
 /// cell accounting. `None` (control char) is treated as 1.
+pub fn program_resume_report(token: &str, pid: u32, time: u64, argv: Option<&[String]>) -> String {
+    let record = match argv {
+        Some(argv) => {
+            let encoded: Vec<String> = argv
+                .iter()
+                .map(|arg| base64::engine::general_purpose::STANDARD.encode(arg))
+                .collect();
+            format!("argv={}", encoded.join(","))
+        }
+        None => "clear=1".to_string(),
+    };
+    let body = format!("pid={pid}:time={time}:{record}");
+    let mac = crate::session_reducer::sha256_hex(format!("{body}:{token}").as_bytes());
+    format!("\x1b]7577;{body}:mac={mac}\x1b\\")
+}
+
 fn char_width(c: char) -> usize {
     c.width_cjk().unwrap_or(1)
 }
@@ -326,6 +344,20 @@ impl Terminal {
         }
     }
 
+    pub fn report_resume(&self, token: Option<&str>, argv: Option<&[String]>) {
+        let Some(token) = token else {
+            return;
+        };
+        if !self.tty {
+            return;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        self.out
+            .print(&program_resume_report(token, std::process::id(), now, argv));
+    }
+
     pub fn report_status(&self, state: &str) {
         if self.tty {
             self.out
@@ -618,5 +650,18 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("›"));
         assert!(text.contains("你a"));
+    }
+
+    #[test]
+    fn program_resume_report_matches_specification() {
+        let argv = ["resume-wrap", "ssh", "devbox"].map(String::from);
+        assert_eq!(
+            program_resume_report("dummy-token-replace-me", 90412, 1795543200, Some(&argv)),
+            "\x1b]7577;pid=90412:time=1795543200:argv=cmVzdW1lLXdyYXA=,c3No,ZGV2Ym94:mac=e76149d0ba54a83570ffab0583867dacdfa23928ba9d18604f0badea88b62b65\x1b\\"
+        );
+        assert_eq!(
+            program_resume_report("dummy-token-replace-me", 74877, 1795543200, None),
+            "\x1b]7577;pid=74877:time=1795543200:clear=1:mac=c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93\x1b\\"
+        );
     }
 }

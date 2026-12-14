@@ -97,22 +97,36 @@ async def run_repl_command(terminal: Terminal, agent: Agent, skills: list[dict],
     return await terminal.run(agent, lambda: agent.run_agent_loop(text))
 
 
-async def run_repl(terminal: Terminal, agent: Agent, skills: list[dict]) -> None:
+def resume_argv(args: argparse.Namespace, session_id: str) -> list[str]:
+    argv = [os.path.abspath(sys.argv[0]), "--session", session_id, "--cwd", os.getcwd()]
+    for flag, values in (("--plugin", args.plugin), ("--mcp", args.mcp), ("--skill", args.skill)):
+        for value in values:
+            argv += [flag, value]
+    return argv
+
+
+async def run_repl(terminal: Terminal, agent: Agent, skills: list[dict], resume_token: str | None, argv: list[str]) -> None:
     print("Esc aborts the active operation; Ctrl+C exits.\n/compact  /skill:name  /exit")
     terminal.report_status("idle")
-    while True:
-        text = terminal.readline("\x1b[32m›\x1b[0m ")
-        if not text:
-            continue
-        if text == "/exit":
-            return
-        answer = await run_repl_command(terminal, agent, skills, text)
-        if answer is None:
-            continue
-        print_answer(agent, answer)
+    terminal.report_resume(resume_token, argv)
+    try:
+        while True:
+            text = terminal.readline("\x1b[32m›\x1b[0m ")
+            if not text:
+                continue
+            if text == "/exit":
+                break
+            answer = await run_repl_command(terminal, agent, skills, text)
+            if answer is None:
+                continue
+            print_answer(agent, answer)
+    except KeyboardInterrupt:
+        terminal.report_resume(resume_token)
+        raise
+    terminal.report_resume(resume_token)
 
 
-async def run_terminal(args: argparse.Namespace, agent: Agent, skills: list[dict]) -> None:
+async def run_terminal(args: argparse.Namespace, agent: Agent, skills: list[dict], resume_token: str | None) -> None:
     with Terminal() as terminal:
         if args.session:
             recovered = await terminal.run(agent, agent.resume_session)
@@ -121,7 +135,7 @@ async def run_terminal(args: argparse.Namespace, agent: Agent, skills: list[dict
         if args.prompt:
             await run_one_shot(terminal, agent, " ".join(args.prompt))
             return
-        await run_repl(terminal, agent, skills)
+        await run_repl(terminal, agent, skills, resume_token, resume_argv(args, agent.session.id))
 
 
 def emit_json(event: dict) -> None:
@@ -132,7 +146,7 @@ def mcp_failure_cause(error: BaseException) -> str:
     return "timeout" if isinstance(error, TimeoutError) or "timeout" in str(error).lower() else "connection_failed"
 
 
-async def run_session(args: argparse.Namespace, aliases: list[str], local_tools: list[dict]) -> int:
+async def run_session(args: argparse.Namespace, aliases: list[str], local_tools: list[dict], resume_token: str | None) -> int:
     cwd = Path.cwd().resolve()
     lifecycle = ExecutionLifecycle([create_telemetry(), *([CallbackSink(emit_json)] if args.json else [])])
     startup_started = time.monotonic()
@@ -211,7 +225,7 @@ async def run_session(args: argparse.Namespace, aliases: list[str], local_tools:
         install_tool_printer(agent)
         print_banner(session, tools, aliases, bool(args.session))
         with suppress(KeyboardInterrupt):
-            await run_terminal(args, agent, skills)
+            await run_terminal(args, agent, skills, resume_token)
         print(f"\nResume: tiny-py --session {session.id}")
         return 0
     finally:
@@ -224,6 +238,7 @@ async def run_session(args: argparse.Namespace, aliases: list[str], local_tools:
 
 async def run_cli(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    resume_token = os.environ.pop("OSC7577_TOKEN", None)
     if args.cwd:
         path = Path(args.cwd).resolve()
         if not path.is_dir():
@@ -235,7 +250,7 @@ async def run_cli(argv: list[str] | None = None) -> int:
     local_tools = selected_local_tools(args.plugin)
     aliases = split_names(args.mcp)
     try:
-        return await run_session(args, aliases, local_tools)
+        return await run_session(args, aliases, local_tools, resume_token)
     finally:
         await close_background_processes()
 

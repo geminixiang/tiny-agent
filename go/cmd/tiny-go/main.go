@@ -1314,6 +1314,8 @@ func runCLI(args []string) error {
 	if err != nil {
 		return err
 	}
+	resumeToken := os.Getenv("OSC7577_TOKEN")
+	os.Unsetenv("OSC7577_TOKEN")
 	if jsonMode && oneShot == "" {
 		return errors.New("--json requires a one-shot prompt.")
 	}
@@ -1467,10 +1469,29 @@ func runCLI(args []string) error {
 	}
 	fmt.Fprintln(out, "Esc aborts the active operation; Ctrl+C exits.\n/compact  /skill:name  /exit")
 	tty.reportStatus("idle")
+	executable, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	resumeArgv := []string{executable, "--session", session.ID, "--cwd", cwd}
+	for _, name := range plugins {
+		resumeArgv = append(resumeArgv, "--plugin", name)
+	}
+	for _, alias := range mcpAliases {
+		resumeArgv = append(resumeArgv, "--mcp", alias)
+	}
+	for _, skill := range extras {
+		resumeArgv = append(resumeArgv, "--skill", skill)
+	}
+	tty.reportResume(resumeToken, resumeArgv)
+	exitByUser := func() {
+		tty.reportResume(resumeToken, nil)
+		resume()
+	}
 	for {
 		input, err := tty.readLine("\x1b[32m›\x1b[0m ")
 		if errors.Is(err, io.EOF) || errors.Is(err, errExit) {
-			resume()
+			exitByUser()
 			return nil
 		}
 		if err != nil {
@@ -1480,7 +1501,7 @@ func runCLI(args []string) error {
 			continue
 		}
 		if input == "/exit" {
-			resume()
+			exitByUser()
 			return nil
 		}
 		var answer string
@@ -1492,7 +1513,7 @@ func runCLI(args []string) error {
 			answer, err = tty.run(agent, func() (string, error) { return agent.runAgentLoop(input) })
 		}
 		if errors.Is(err, errExit) {
-			resume()
+			exitByUser()
 			return nil
 		}
 		if err != nil {

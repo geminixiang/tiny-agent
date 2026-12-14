@@ -749,3 +749,16 @@ func TestCancelModelPersistsAndReconcilesAbort(t *testing.T) {
 		t.Fatalf("abort facts missing: %s", data)
 	}
 }
+
+func TestProgramResumeReportMatchesSpecification(t *testing.T) {
+	got := programResumeReport("dummy-token-replace-me", 90412, 1795543200, []string{"resume-wrap", "ssh", "devbox"})
+	want := "\x1b]7577;pid=90412:time=1795543200:argv=cmVzdW1lLXdyYXA=,c3No,ZGV2Ym94:mac=e76149d0ba54a83570ffab0583867dacdfa23928ba9d18604f0badea88b62b65\x1b\\"
+	if got != want {
+		t.Fatalf("argv report = %q", got)
+	}
+	got = programResumeReport("dummy-token-replace-me", 74877, 1795543200, nil)
+	want = "\x1b]7577;pid=74877:time=1795543200:clear=1:mac=c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93\x1b\\"
+	if got != want {
+		t.Fatalf("clear report = %q", got)
+	}
+}

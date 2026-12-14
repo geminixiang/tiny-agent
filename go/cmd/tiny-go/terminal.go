@@ -3,6 +3,9 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -241,6 +244,26 @@ func (t *terminal) readLine(prompt string) (string, error) {
 func (t *terminal) reportStatus(state string) {
 	if t.old != nil {
 		fmt.Fprintf(t.out, "\x1b]7501;state=%s:app=tiny-agent\x1b\\", state)
+	}
+}
+
+func programResumeReport(token string, pid int, at int64, argv []string) string {
+	record := "clear=1"
+	if argv != nil {
+		encoded := make([]string, len(argv))
+		for i, arg := range argv {
+			encoded[i] = base64.StdEncoding.EncodeToString([]byte(arg))
+		}
+		record = "argv=" + strings.Join(encoded, ",")
+	}
+	body := fmt.Sprintf("pid=%d:time=%d:%s", pid, at, record)
+	mac := sha256.Sum256([]byte(body + ":" + token))
+	return "\x1b]7577;" + body + ":mac=" + hex.EncodeToString(mac[:]) + "\x1b\\"
+}
+
+func (t *terminal) reportResume(token string, argv []string) {
+	if t.old != nil && token != "" {
+		fmt.Fprint(t.out, programResumeReport(token, os.Getpid(), time.Now().Unix(), argv))
 	}
 }
 
