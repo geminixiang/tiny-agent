@@ -1,68 +1,44 @@
 <p class="lead">
-    <strong>一句話掌握本章核心</strong>：Context Engineering 不是「把所有資料都塞給模型」，而是建立<strong>結構化分層（Layering）</strong>與<strong>漸進式載入（Progressive Loading）</strong>機制：讓通用規則常駐、專案規範明確隔離、領域知識（Skills）僅在命中時動態載入。
+    當一個專案累積了架構規範、測試指令、部署手冊與十幾份領域工作流時，最直覺的做法是把它們全部貼進 System Prompt。結果通常很慘：還沒開始問第一個問題，Context Window 就被吃掉一半，而且大量與當下任務無關的規則會直接稀釋模型的注意力。Context Engineering 的核心不是「全給」，而是<strong>分層與按需載入</strong>。
 </p>
 
-<h2 id="layers">Context 的四種組裝來源</h2>
+<h2 id="layers">Context 的四個組裝來源</h2>
 <p>
-    在組裝每次 API Request 時，可把 tiny-agent 的輸入理解為四種來源。這是 Host 端的組裝模型，不是 provider 協定原生的四級權限：Project Rules 與 Skill Metadata 實際上都被串進同一則 <code>system</code> message，Conversation 則是後續 transcript。
+    tiny-agent 把送給模型的上下文分成四個來源來管理。先說清楚一個常見誤解：這四層是 Host 端的組裝架構，不是模型協定原生的四級權限——前三者（基礎指令、<code>AGENTS.md</code>、Skill 索引）實際上都會被組進開頭那則 <code>system</code> 訊息裡，只有第四層才是動態累積的對話紀錄。
 </p>
 
-<!-- [IMAGE_PROMPT_START]
-【圖片位置】：04-context-skills / Context 4 層金字塔與漸進載入圖
-【圖片形式】：分層金字塔與動態載入示意圖 (Pyramid Architecture & Progressive Loading Diagram)
-【核心概念】：Context 4 種來源與 Skill 動態載入流程
-【視覺元素】：
-  1. 金字塔結構（由上至下）：
-     - Layer 1 (頂層/常駐): System Prompt（核心身分、環境、Workflow）
-     - Layer 2: Project Context (AGENTS.md 全文隔離區塊)
-     - Layer 3: Skill Metadata (僅名稱與簡介，~50 Tokens/個)
-     - Layer 4 (底層/動態): Conversation Messages (User, Assistant, Tool 結果)
-  2. 右側動態分支：
-     - 當任務命中 Skill A $\to$ 觸發 read tool 讀取 SKILL.md $\to$ 僅將該 Skill 正文寫入 Conversation。
-【AI 繪圖/SVG Prompt】：
-"Four-layer pyramid architecture diagram of AI Agent Context engineering. Layer 1: Base System Prompt. Layer 2: Project Rules (AGENTS.md). Layer 3: Skill Metadata Index (lightweight cards). Layer 4: Active Conversation Transcript. On the right, an arrow shows 'Targeted Trigger' reading 'SKILL.md' dynamically via Read Tool and appending to transcript. Clean vector graphics, emerald green and slate tones on pure white background."
-[IMAGE_PROMPT_END] -->
-<figure class="diagram-embed">
+<figure class="diagram-embed" id="fig-04-context-pyramid" aria-labelledby="fig-04-context-pyramid-caption">
     <img src="<!-- ASSET:04-context-pyramid.png -->" alt="Context 四層金字塔與 Skill 漸進式按需載入架構圖" loading="lazy" />
-    <figcaption>圖 4.1：Context 組裝來源與 Progressive Loading——圖中的層次是教學分類，不代表 provider 額外提供四級 priority arbitration。</figcaption>
+    <figcaption id="fig-04-context-pyramid-caption">
+        圖 1：Context 組裝層次與 Progressive Loading。常駐的系統與專案規範維持穩定前綴，領域知識只在命中任務時才讀入對話。
+    </figcaption>
 </figure>
 
 <table>
     <thead>
-        <tr><th>Context 層級</th><th>資料來源</th><th>生命週期與特性</th><th>Token 佔用成本</th></tr>
+        <tr><th>組裝來源</th><th>內容定位</th><th>成本與快取特性</th></tr>
     </thead>
     <tbody>
-        <tr><td><strong>1. Base Instructions</strong></td><td>內建 Runtime</td><td>核心 Agent 身分、基本 Workflow 準則。組入 system message</td><td>固定文字，但 token 數依 tokenizer／model 而異</td></tr>
-        <tr><td><strong>2. Project Rules</strong></td><td><code>./AGENTS.md</code></td><td>目前專案特定的 Coding Style、禁忌與指令。同樣組入 system message</td><td>隨檔案長度增加。穩定 prefix 可能符合 Prompt Cache 條件</td></tr>
-        <tr><td><strong>3. Skill Metadata</strong></td><td><code>.tiny-agent/skills/**/SKILL.md</code> 與 <code>--skill</code></td><td>索引只放 Name、Description 與 Location，不預載正文</td><td>仍會隨 skill 數量、描述與路徑長度線性增加，但通常遠小於全文</td></tr>
-        <tr><td><strong>4. Conversation</strong></td><td>即時對話歷程</td><td>動態 Append 的 User 指令、Tool Calls 與 Observations</td><td>持續成長（需透過 Compaction 治理）</td></tr>
+        <tr><td><strong>1. Base Instructions</strong></td><td>Agent 身分、工具使用原則與基本工作流</td><td>固定常駐，構成最穩定的 Prompt Cache 前綴</td></tr>
+        <tr><td><strong>2. Project Rules</strong></td><td>工作目錄下的 <code>./AGENTS.md</code></td><td>同一專案內穩定不變，適合放團隊共識與規範</td></tr>
+        <tr><td><strong>3. Skill Metadata</strong></td><td>各 Skill 的名稱、一句話簡介與檔案路徑</td><td>隨 Skill 數量線性增長，但遠小於預載全文</td></tr>
+        <tr><td><strong>4. Conversation</strong></td><td>使用者指令、模型回覆、工具輸出與摘要</td><td>持續膨脹，需搭配輸出截斷與歷史壓縮治理</td></tr>
     </tbody>
 </table>
 
-<h2 id="agents-md">AGENTS.md：專案規則的結構化隔離</h2>
+<h2 id="agents-md">AGENTS.md：把專案共識留給專案</h2>
 <p>
-    專案規則不應隨意散落在 System Prompt 之中。tiny-agent 啟動時讀取工作目錄下的 <code>./AGENTS.md</code>，並將其包裝在具備語意邊界的 XML 標籤內：
+    通用的 coding 原則屬於 Agent Runtime，但「這個 repo 用四格縮排」「不要加無意義的 <code>try/catch</code>」「跑哪個指令驗證」屬於專案本身。tiny-agent 啟動時會自動讀取工作目錄下的 <code>AGENTS.md</code>，並用 <code>&lt;project_context&gt;</code> 標籤包進系統提示中。
 </p>
-
-<pre data-lang="xml"><code>&lt;project_context&gt;
-Project-specific instructions and guidelines:
-&lt;project_instructions path="/workspace/AGENTS.md"&gt;
-- 遵循 LBYL 原則，禁止無意義 try/catch
-- 檔案工具使用 4 空格縮排
-- 測試覆蓋率必須維持 100%
-&lt;/project_instructions&gt;
-&lt;/project_context&gt;</code></pre>
 
 <aside class="note">
-    <strong>最佳實踐與信任邊界</strong>：<code>AGENTS.md</code> 適合存放架構決策、團隊規範與測試命令。API 金鑰、密碼等敏感憑證應交由 secrets manager／環境注入，不應提交到這類專案文字檔。XML-like 標籤只提供模型可讀的語意分隔，沒有 escaping、簽章或權限隔離。檔案內容仍是 prompt text，不能把標籤視為 prompt-injection 防線。
+    <strong>標籤是語意提示，不是安全防線</strong>
+    <code>&lt;project_context&gt;</code> 這類 XML 風格標籤只是讓模型更容易區分指令來源，本身沒有跳脫、簽章或權限隔離；檔案內容依然是普通提示詞文字，不能拿來防禦 prompt injection，也絕不該在裡面放 API Key 或密碼。
 </aside>
 
-<h2 id="skills">Skills 的漸進式載入 (Progressive Loading)</h2>
+<h2 id="skills">Skills 的漸進載入（Progressive Loading）</h2>
 <p>
-    <strong>核心設計哲學</strong>：不要在啟動時把所有 Skill 的正文全數灌入！
-</p>
-<p>
-    系統啟動時遞迴掃描目錄，以小型 parser 從 frontmatter 抽取單行 <code>name</code> 與 <code>description</code>，再加上檔案 location 建立輕量索引。它不是完整 YAML parser。多行 scalar、巢狀結構等一般 YAML 語法不在此教學實作的 contract 內：
+    比起一次把所有領域手冊塞滿視窗，tiny-agent 借鏡 Pi 的做法，把每一份 Skill 拆成「啟動索引」與「任務正文」兩階段：啟動時掃描 <code>.tiny-agent/skills/**/SKILL.md</code>（以及 <code>--skill</code> 額外指定的檔案），只抽取開頭 frontmatter 的 <code>name</code> 與 <code>description</code> 加上路徑，放進 <code>&lt;available_skills&gt;</code> 清單。
 </p>
 
 <pre data-lang="yaml"><code>---
@@ -70,132 +46,69 @@ name: i-have-adhd
 description: 針對 ADHD 讀者最佳化輸出結構，提供結論先行、高對比度表格與精簡清單。
 ---</code></pre>
 
-<table>
-    <thead>
-        <tr><th>比較項目</th><th>全部預先載入 (Eager All-in)</th><th>漸進式按需載入 (Progressive Loading)</th></tr>
-    </thead>
-    <tbody>
-        <tr><td><strong>初始 Token 消耗</strong></td><td>隨 Skill 全文總長線性增加</td><td>也會隨 metadata 數量線性增加，但斜率通常較低。應以目標 model tokenizer 實測</td></tr>
-        <tr><td><strong>模型注意力聚焦</strong></td><td>❌ 充斥大量無關領域規則，干擾推論</td><td>✅ 保持上下文純淨，模型只關注當前任務</td></tr>
-        <tr><td><strong>可稽核性 (Auditability)</strong></td><td>正文從 request 一開始就存在，較難分辨何時真正使用</td><td>Autonomous route 若呼叫 <code>read(SKILL.md)</code>，該 tool call/result 會進 durable Session。這能證明曾讀取，不證明模型確實遵循或正確理解</td></tr>
-    </tbody>
-</table>
-
-<h3 id="skill-loading-paths">兩種合法的 Skill 載入路徑</h3>
+<p>
+    等到真正的任務進來時，有兩條截然不同的載入路徑：
+</p>
 <ol>
-    <li><strong>模型自主觸發（Autonomous Route）</strong>：<br>
-        模型閱讀 Metadata 後，判斷當前任務匹配該 Skill，主動呼叫 <code>read(path: ".tiny-agent/skills/.../SKILL.md")</code>。System prompt 要求缺少能力時說明限制，而 runtime 能保證的是「未提供的 tool 不會被派發」。它無法保證模型一定誠實、一定選中正確 Skill 或一定產生特定措辭。
-    </li>
-    <li><strong>使用者顯式指定（CLI Slash Command Route）</strong>：<br>
-        使用者輸入 <code>/skill:i-have-adhd 說明架構</code>。CLI 作為 Trusted Host 會直接讀取本機 Skill 檔案，將全文附加至本次 User Message 送入，<strong>此路徑完全不需要賦予模型 <code>read</code> 權限</strong>。
-    </li>
+    <li><strong>模型自主觸發</strong>：模型在索引裡看到符合的 Skill，主動呼叫 <code>read</code> 讀取該 <code>SKILL.md</code> 正文。這條路徑需要啟用 <code>read</code> 工具，優點是讀取動作會完整寫進 Session 紀錄，事後可稽核。</li>
+    <li><strong>使用者顯式呼叫（<code>/skill:&lt;name&gt;</code>）</strong>：CLI 作為可信的外殼直接把檔案讀出來，隨當次使用者訊息一起送出。即使本次執行完全沒有開放 <code>read</code> 工具，這條路徑依然可用。</li>
 </ol>
 
-<h2 id="context-growth">Context 膨脹與治理防線</h2>
+<h2 id="deep-dive-parsing">刻意克制：為什麼不引入完整 YAML Parser？</h2>
 <p>
-    在多輪對話中，每一次 Tool 的執行結果（尤其是大型 Log 或檔案讀取）都會使 Transcript 迅速膨脹：
+    打開 <code>typescript/src/index.ts</code> 的 <code>loadSkills()</code>，你會發現 tiny-agent 沒有為了讀取兩行 frontmatter 就引入一套完整的 YAML 套件，而是用不到十行正規表示式抽取單行 <code>name</code> 與 <code>description</code>（若省略 <code>name</code> 則直接沿用所在目錄名）：
 </p>
 
-<pre data-lang="text"><code>Round 1: [System] + [User] ───────────────→  500 Tokens
-Round 2: ... + [Assistant] + [Tool: read] ─→ 4,500 Tokens
-Round 3: ... + [Tool: bash test] ─────────→ 12,000 Tokens (持續累積...)</code></pre>
+<pre data-lang="ts"><code>const head = text.match(/^---\n([\s\S]*?)\n---/)?.[1] ?? "";
+const field = (key: string) =&gt;
+    head.match(new RegExp(`^${key}:\\s*["']?(.*?)["']?$`, "m"))?.[1] ?? "";
+return {
+    name: field("name") || basename(dirname(path)),
+    description: field("description"),
+    path,
+};</code></pre>
 
 <p>
-    即使 Provider 支援 Prompt Cache 降低費用，<strong>Context Window 的物理上限依然存在</strong>。完整的 Context 治理必須包含：
+    這是一個典型的教學與工程取捨：省掉一整包外部相依性、降低解析複雜度與潛在安全風險，代價則是明確不支援多行字串或巢狀 YAML 語法。把契約畫小、講清楚，往往比默默吞下龐大依賴更可靠。
+</p>
+
+<h2 id="context-growth">控制上下文膨脹的三道護欄</h2>
+<p>
+    即使初始 Context 很乾淨，只要 Agent 開始讀檔、跑測試，幾輪下來 Transcript 依然會快速長大。tiny-agent 在三個不同時間點分別止血：
 </p>
 <ul>
-    <li><strong>Tool 邊界截斷</strong>：單次 <code>read</code> 最多 2,000 行 / 50KB。<code>bash</code> 輸出限制長度。</li>
-    <li><strong>Skill 漸進載入</strong>：維持極小 Initial Context。</li>
-    <li><strong>Durable Compaction（歷史壓縮）</strong>：適時將舊對話總結為精確 Facts（詳見第 7 章）。</li>
+    <li><strong>啟動時</strong>：靠 Skills 漸進載入壓低基礎開銷。</li>
+    <li><strong>執行工具時</strong>：<code>read</code> 與 <code>bash</code> 強制截斷過長輸出（<code>bash</code> 遭截斷時會把完整輸出另外存檔並回報路徑，讓模型能局部查閱）。</li>
+    <li><strong>長對話累積時</strong>：透過手動 <code>/compact</code> 或達門檻自動觸發的 Durable Compaction，把舊歷程折疊成精煉摘要（第 7 章詳解）。</li>
 </ul>
 
-<h2 id="deep-dive-parsing">深度解析：Frontmatter 小型解析器的邊界與設計取捨</h2>
+<h2 id="hands-on">動手建立一個自訂 Skill</h2>
 <p>
-    tiny-agent 在讀取 <code>SKILL.md</code> 時，並未引入肥大的外部 YAML 解析套件，而是採用了一個幾十行的輕量解析器。這個設計取捨貫徹了「教學專案保持核心清晰」的原則，但也確立了嚴格的語法契約：
+    在工作目錄建立一份小型 Skill，親自對比「模型自主讀取」與「CLI 顯式注入」兩條路徑的差別：
 </p>
 
-<pre data-lang="ts"><code>// tiny-agent 內建 Skill Frontmatter 解析契約
-// 1. 僅辨識檔案最前端以 --- 包裹的標頭
-// 2. 僅抽取單行鍵值對：name 與 description
-// 3. 不支援巢狀結構、多行字串、錨點 (Anchors) 或複雜類型
-function parseSkillMetadata(content: string): { name: string; description: string } | null {
-    const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
-    if (!match) return null;
-    
-    // 嚴格比對頂層的 name 與 description 欄位
-    const nameMatch = match[1].match(/^name:\s*(.+)$/m);
-    const descMatch = match[1].match(/^description:\s*(.+)$/m);
-    if (!nameMatch || !descMatch) return null;
-
-    return {
-        name: nameMatch[1].trim(),
-        description: descMatch[1].trim(),
-    };
-}</code></pre>
-
-<p>
-    <strong>為什麼不用標準 YAML 套件？</strong><br>
-    在 Agent 的啟動流程中，可能需要掃描專案內數十個 Skills。引入完整的 YAML Parser 會帶來額外的相依性包袱，甚至引入潛在的 Prototype Pollution 或 ReDoS 安全風險。透過限制語法為極簡契約，系統在啟動階段只需花費數毫秒即可完成所有 Skill 中繼資料的抽取。
-</p>
-
-<h2 id="hands-on">動手驗證 (Hands-on Lab)</h2>
-<p>
-    本實驗將引導你動手打造一個專屬的自訂 Skill，並親自驗證 Agent 如何透過漸進式按需載入（Progressive Loading）來維持極簡的初始上下文：
-</p>
-
-<h3 id="lab-1">實驗一：撰寫自訂 Skill 並觀察中繼資料索引</h3>
-<p>
-    在當前目錄建立一個符合 tiny-agent 規範的 Skill 定義檔：
-</p>
-
-<pre data-lang="sh"><code># 1. 建立技能目錄結構
-mkdir -p .tiny-agent/skills/taiwan-locale
-
-# 2. 撰寫 SKILL.md，包含 Frontmatter 標頭與具體操作指引
+<pre data-lang="sh"><code>mkdir -p .tiny-agent/skills/taiwan-locale
 cat &lt;&lt;'EOF' &gt; .tiny-agent/skills/taiwan-locale/SKILL.md
 ---
 name: taiwan-locale
-description: 協助校驗文字符合臺灣繁體資工習慣用語，例如呼叫、記憶體、行程。
+description: 校對技術文件為台灣慣用繁體資工用語。
 ---
 
-# 臺灣資工詞彙校正指南
-當使用者詢問用語時，請務必依據下列規範：
-- 「調用」請轉換為「呼叫 (Call)」
-- 「內存」請轉換為「記憶體 (Memory)」
-- 「進程 / 線程」請轉換為「行程 (Process) / 執行緒 (Thread)」
-EOF</code></pre>
+請將常見用語統一為台灣慣例：呼叫（非調用）、記憶體（非內存）、行程（非進程）。
+EOF
 
-<h3 id="lab-2">實驗二：自主觸發載入 vs. 顯式指令載入</h3>
-<p>
-    現在我們分別以兩種路徑觀察系統的行為差異：
-</p>
-
-<pre data-lang="sh"><code># 路徑 A：模型自主觸發（需要 read 工具權限）
-# 模型看見中繼資料後，主動呼叫 read 讀取 SKILL.md 全文
-tiny-ts --plugin read "請確認這段程式碼中是否包含非臺灣用語：'這個函數會調用系統底層進程'"
-
-# 路徑 B：Trusted Host 顯式載入（完全不需 read 工具）
-# CLI 作為信任外殼，在啟動前直接將 SKILL.md 注入至 User Message
-tiny-ts --plugin write "/skill:taiwan-locale 校驗這句話：'釋放未使用的內存'"</code></pre>
+tiny-ts --plugin read "確認這句是否符合台灣用語：這個函數會調用底層進程"
+tiny-ts --plugin write "/skill:taiwan-locale 校對這句：釋放未使用的內存"</code></pre>
 
 <p>
-    <strong>實驗觀察重點</strong>：
-</p>
-<ol>
-    <li>在路徑 A 中，檢視 <code>.tiny-agent/sessions/</code> 內的 JSONL 日誌，你會發現一筆具體的 <code>read</code> Tool Call 及其 Observation，這留下了完整的可稽核軌跡。</li>
-    <li>在路徑 B 中，模型在未被賦予 <code>read</code> 權限的狀態下，依然成功獲得了領域知識。這證明了「Host 端 Trusted Seam」可以在不對模型放寬系統特權的前提下，靈活注入必要的情境。</li>
-</ol>
-
-<p class="bridge">
-    至此，我們已經掌握了 Agent 的大腦（Model）、手腳（Tools）與注意力（Context）。實際 CLI 在開始工作前就會建立或開啟 JSONL Session，並在每一步追加 facts。記憶體中的 <code>messages</code> 只是可由 durable log 重建的 active view。下一章將把這條已存在的持久化路徑拆開，說明<strong>先記 Intent，再發動 Effect</strong>的寫入順序、torn-tail 修復與明確的 durability 限制。
-
+    第一條指令會在 Session 紀錄裡留下一筆明確的 <code>read</code> 工具呼叫；第二條指令即使完全沒有開放 <code>read</code>，依然能讓模型套用同一份規範。
 </p>
 
 <aside class="note">
-    <strong>原始碼與權威來源</strong>　
-    <a href="https://github.com/geminixiang/tiny-agent/blob/main/typescript/src/index.ts">TypeScript Project Context／Skill discovery 與 system prompt 組裝</a>、
-    <a href="https://github.com/geminixiang/tiny-agent/blob/main/typescript/src/cli.ts">Slash Command 的 Trusted Host 載入路徑</a>、
-    <a href="https://github.com/geminixiang/tiny-agent/blob/main/.tiny-agent/skills/i-have-adhd/SKILL.md">ADHD 友善 Skill 範例</a>、
-    <a href="https://platform.openai.com/docs/guides/prompt-caching">OpenAI Prompt Caching：降低重複 prefix 的成本與延遲</a>、
-    <a href="https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html">OWASP Secrets Management Cheat Sheet</a>。
+    <strong>對照正式程式碼</strong>
+    Project context 與 Skill 載入位於 <a href="https://github.com/geminixiang/tiny-agent/blob/main/typescript/src/index.ts"><code>typescript/src/index.ts</code></a> 的 <code>loadProjectInstructions()</code> 與 <code>loadSkills()</code>；<code>/skill:</code> 的顯式展開位於 <a href="https://github.com/geminixiang/tiny-agent/blob/main/typescript/src/cli.ts"><code>typescript/src/cli.ts</code></a>。
 </aside>
+
+<p class="bridge">
+    走到這裡，你已經完整掌握了簡易 tiny-agent 的核心：共同語言、最小閉環、Provider 防線、工具與上下文管理。如果行程永遠不會中途崩潰，這本書到這裡就可以收尾了。但真實世界會斷線、會 OOM、會被按 Esc——第三部我們開始直面<strong>可靠執行</strong>，先從 <strong>Append-only Session</strong> 談起。
+</p>

@@ -1,180 +1,94 @@
 <p class="lead">
-    <strong>一句話掌握本章核心</strong>：將 Agent 推向 Production 需要三類工程防線——<strong>測試金字塔</strong>驗證已定義的 contract 並累積可重現信心。<strong>可觀測性（Observability）</strong>量化成本、延遲與失敗。<strong>安全邊界與執行膠囊（Execution Capsule）</strong>則由部署層限制不可信程式能觸及的資源。tiny-agent 四語言 CLI 本身仍是普通 host process，沒有內建 container、cgroup 或 egress sandbox。
+    把一個本機好用的 Agent 放進團隊 CI 或線上環境，馬上會撞上三個不同層次的問題：怎麼在不燒光 API 預算的前提下驗證程式沒改壞？怎麼區分「模型真的修好了」與「模型只是講得頭頭是道」？以及如果程式碼或輸入不可信，到底該由誰扛起隔離責任？
 </p>
 
-<h2 id="testing-pyramid">Agent 測試金字塔：三個層級的驗證</h2>
+<h2 id="testing-pyramid">Agent 測試金字塔：把昂貴的模型呼叫留在最頂層</h2>
 <p>
-    建立 Agent 測試體系時，切忌將所有測試都綁定在高昂且不穩定的真實 LLM API 上：
+    最常見的反模式，是把每一次 PR 檢查都綁在真實 LLM API 上——不只慢、花錢，還因為取樣隨機性導致 CI 天天誤報。tiny-agent 把驗證拆成三層，讓日常開發門檻完全離線、可快速重現：
 </p>
 
-<!-- [IMAGE_PROMPT_START]
-【圖片位置】：08-test-observe-secure / Agent 測試金字塔架構圖
-【圖片形式】：測試金字塔與評估管道圖 (Testing Pyramid & Evaluation Pipeline Diagram)
-【核心概念】：3 層測試劃分（合約單元測試 $\to$ 多語言一致性整合測試 $\to$ 實機能力評估）
-【視覺元素】：
-  1. 金字塔底層 (寬廣 / 免費 / 毫秒級): Unit & Contract Tests（Provider Normalization, Pure Reducer, Planner Fixtures）。
-  2. 金字塔中層 (快速 / Deterministic): Conformance & Integration Tests（4 語言 CLI 行為對齊、MCP Loopback Mock）。
-  3. 金字塔頂層 (高成本 / 真實 API): Capability Evals（真實 Coding Task、Hidden Verifier 判定 Pass/Fail）。
-  4. 側邊標示：CI Release Gate 依賴離線底層與中層測試。結果應可重跑，但不宣稱涵蓋所有 OS/timing 狀況。
-【AI 繪圖/SVG Prompt】：
-"Three-tier testing pyramid diagram for AI Agent engineering. Base Tier (broadest, green): 'Unit & Contract Tests' (pure functions, offline fixtures, 0 cost). Middle Tier (blue): 'Conformance & Multi-lang Integration' (CLI parity, Mock MCP loopback). Top Tier (amber): 'Capability Evals' (real LLM tasks with hidden verifiers). Crisp technical vector style on white background."
-[IMAGE_PROMPT_END] -->
-<figure class="diagram-embed">
+<figure class="diagram-embed" id="fig-08-testing-pyramid" aria-labelledby="fig-08-testing-pyramid-caption">
     <img src="<!-- ASSET:08-testing-pyramid.png -->" alt="AI Agent 三層測試金字塔架構圖" loading="lazy" />
-    <figcaption>圖 8.1：Agent 測試金字塔——單元與一致性測試離線驗證已定義 contract，實機能力評估衡量真實任務品質。</figcaption>
+    <figcaption id="fig-08-testing-pyramid-caption">
+        圖 1：Agent 測試金字塔。底層與中層全部離線執行，守住四語言契約；頂層才用真實模型與隱藏驗證器量測任務品質。
+    </figcaption>
 </figure>
 
 <table>
     <thead>
-        <tr><th>測試層級</th><th>驗證核心目標</th><th>是否消耗真實 API 額度？</th><th>在 CI/CD 中的角色</th></tr>
+        <tr><th>層級</th><th>驗證對象</th><th>成本與在 CI 的角色</th></tr>
     </thead>
     <tbody>
-        <tr><td><strong>1. Unit &amp; Contract</strong></td><td>Provider 正規化、Pure Reducer 狀態重組、Pure Planner 決策</td><td>❌ <strong>否</strong>（純離線）</td><td><strong>Release Gate 核心門檻</strong>：PR 必須通過目前定義的 assertions。通過不等於證明未涵蓋情境也正確</td></tr>
-        <tr><td><strong>2. Conformance &amp; Integration</strong></td><td>以共享 schema/fixtures 與各語言測試追求 TS/Go/Python/Rust 行為等價。MCP 使用本機 fixture</td><td>❌ <strong>否</strong>（使用 Mock Server）</td><td>偵測實作漂移。目前不是單一 runner 對四語言逐 event transcript 做完全同構證明</td></tr>
-        <tr><td><strong>3. Capability Eval</strong></td><td>驗證 Agent 能否自主修復真實 Bug 或重構程式碼</td><td>✅ <strong>是</strong>（呼叫真實 Model）</td><td>定期評測與模型升級時的品質衡量標準</td></tr>
+        <tr><td><strong>1. Unit &amp; Contract</strong></td><td>Provider 正規化、工具守衛、Reducer 與 Planner 純函式</td><td>零 API 費用、快速執行；PR 必過的核心門檻</td></tr>
+        <tr><td><strong>2. Conformance &amp; Integration</strong></td><td>四語言共用 Session fixtures、CLI JSON 契約、本機 Mock MCP</td><td>零 API 費用；抓出 TypeScript、Go、Python、Rust 之間的行為漂移</td></tr>
+        <tr><td><strong>3. Capability Eval</strong></td><td>真實修 Bug、加功能與指令遵循任務</td><td>呼叫真實模型；用於比較預設模型與定期回歸評估</td></tr>
     </tbody>
 </table>
 
-<h2 id="eval">評估原則：Outcome 是客觀分數，Trace 是診斷解釋</h2>
+<h2 id="eval">Eval 的鐵律：結果交給隱藏驗證器，效率只作診斷</h2>
 <p>
-    在 Capability Eval 中，成績判定必須依賴<strong>客觀的外部驗證器（Hidden Verifier）</strong>，而非由模型自我宣稱：
+    在 <code>eval/</code> 的能力評估裡，每個任務都在隔離的暫存目錄執行，最後跑一份 Agent 事先看不見的 <strong>Hidden Verifier</strong>（例如 <code>verify.mjs</code>）。判定標準非常冷酷：<strong>未逾時、Agent 正常退出、且驗證器退出碼為 0</strong> 才算通過。
+</p>
+<p>
+    執行時間、Token 用量與工具呼叫次數是很有價值的效率指標（tiny-agent 預設模型 <code>openai/gpt-5.6-luna</code> 就是依完整跨 runtime eval 數據選出的），但它們永遠不能用來「補償」錯誤結果——省了一半 Token 卻把 Bug 改歪，分數就是 0。
 </p>
 
-<pre data-lang="text"><code>1. 初始化隔離環境 ──→ 將評測程式碼複製至暫存目錄 (Temp Workspace)
-                           ↓
-2. 啟動 Tiny-Agent ──→ 執行修復任務 (記錄 Token, Latency, Tool 次數)
-                           ↓
-3. 執行隱藏測試    ──→ verifier.mjs 或 test.sh
-                           ↓
-4. 判定客觀結果    ──→ 未 timeout AND agent exit 0 AND verifier exit 0 才是 PASS</code></pre>
-
-<aside class="note">
-    <strong>評分防弊準則</strong>：花費時間（Duration）、Token 消耗量與 Tool 呼叫次數僅作為「輔助效率指標」，<strong>絕不能用來補償錯誤的結果</strong>。一個少呼叫兩次 Tool 卻改錯 Bug 的 Agent，得分為 0。
-</aside>
-
-<h2 id="observability">結構化日誌（Structured Run Events）與 Prompt Cache 監控</h2>
+<h2 id="observability">機器可讀的結構化事件（<code>--json</code>）</h2>
 <p>
-    生產環境中的 Agent 應提供機器可讀輸出（如 <code>tiny-ts --json "任務"</code>）。tiny-agent 會輸出 JSONL run events。若要接入 OpenTelemetry Logs 或 Prometheus，仍需另寫 adapter/exporter 與資料治理設定：
+    人看終端機畫面，自動化腳本與監控管線看結構化事件。加上 <code>--json</code> 後，四個語言版本都會在標準輸出逐行印出 JSONL 事件，串起啟動、模型耗時與快取命中率、工具起迄與最終結果。至於如何讓這套事件與 OpenTelemetry／Phoenix 共用同一套提交事實而不互相矛盾，我們在下一章專門拆解。
 </p>
 
-<pre data-lang="json"><code>// 欄位節錄。實際每筆 event 另含 timestamp，run events 還有 endpoint/session/usage 等欄位
-{"type":"run.started","sessionId":"019...","model":"&lt;provider-model-id&gt;"}
-{"type":"model.completed","durationMs":1250.4,"usage":{"input":150,"output":40,"cacheRead":1800,"cacheHitRate":92.3}}
-{"type":"tool.started","toolCallId":"call_1","tool":"read"}
-{"type":"tool.completed","toolCallId":"call_1","tool":"read","durationMs":8.2,"ok":true}
-{"type":"run.completed","result":{"status":"succeeded","answer":"已成功修復檔案。"}}</code></pre>
+<h2 id="security">安全邊界：分清楚誰可信、誰不可信</h2>
+<p>
+    tiny-agent 四個語言的 CLI 本身都是普通的本機行程，刻意不內建容器或網路沙盒。在規劃部署架構前，先把信任邊界畫清楚：
+</p>
 
 <table>
     <thead>
-        <tr><th>監控維度</th><th>關鍵指標 (Metrics)</th><th>異常排查與警示</th></tr>
+        <tr><th>元件</th><th>信任等級</th><th>實際邊界與責任</th></tr>
     </thead>
     <tbody>
-        <tr><td><strong>Prompt Cache 命中率</strong></td><td><code>cacheHitRate</code> (%)</td><td>命中率驟降是診斷訊號。可能原因包含 prefix 改變、TTL、最低快取長度、provider/model routing、cache eligibility 或 usage 欄位缺失，不能由單一指標直接斷定根因。</td></tr>
-        <tr><td><strong>Tool 呼叫延遲</strong></td><td><code>durationMs</code></td><td>監控外部 MCP 或 Bash 指令是否發生長尾延遲或卡死。</td></tr>
-        <tr><td><strong>資料隱私保護</strong></td><td>Payload 分類與脫敏</td><td>Tool events 不含完整 args/result，可降低監控 payload。但 <code>run.completed.result.answer</code>、failure message 與 metadata 仍可能敏感。Production 仍需 redaction、access control、retention 與 tenant binding。</td></tr>
+        <tr><td><strong>Agent 核心執行檔</strong></td><td>受信任（部署假設）</td><td>信任來自鎖定版本、審查與測試，不因語言本身自動可信</td></tr>
+        <tr><td><strong>LLM 輸出與工具參數</strong></td><td>不可信</td><td>一律視為外部輸入，經 Host 與 Tool 驗證後才執行</td></tr>
+        <tr><td><strong>外部 Repository 程式碼</strong></td><td>不可信</td><td>測試腳本與套件勾子可能夾帶惡意指令，絕不在宿主機裸跑</td></tr>
+        <tr><td><strong>MCP 與 <code>--plugin</code></strong></td><td>能力選擇器</td><td>決定「提供哪些工具」，<strong>不是</strong>多租戶權限控制（ACL）或沙盒</td></tr>
     </tbody>
 </table>
 
-<h2 id="security">安全邊界矩陣：誰信任誰？</h2>
+<h2 id="multi-tenant">多租戶隔離：外層的 Execution Capsule</h2>
 <p>
-    在計算機系統安全中，永遠不要信任未經驗證的輸入：
+    如果你要把 tiny-agent 包進雲端服務、替不同客戶跑不可信程式碼，單靠應用層檢查檔名遠遠不夠。隔離必須交給部署層建立的 <strong>Execution Capsule</strong>（容器、gVisor 或微虛擬機），至少守住三件事：
 </p>
 
-<!-- [IMAGE_PROMPT_START]
-【圖片位置】：08-test-observe-secure / 多租戶 Execution Capsule 隔離架構圖
-【圖片形式】：多租戶容器隔離與安全邊界架構圖 (Multi-Tenant Execution Capsule Diagram)
-【核心概念】：Host 控制器、Execution Capsule 與 Untrusted Model/Tools 的安全信任邊界
-【視覺元素】：
-  1. 外層 [Trusted Host & Job Controller]：負責 Tenant 認證、注入憑證、配置資源限制 (cgroups: CPU/RAM/PID)。
-  2. 隔離層 [Execution Capsule (Docker / gVisor Container)]：
-     - 內部運行 Tiny-Agent CLI。
-     - 限制 Network Egress 與 SSRF 防護。
-  3. 核心 [Untrusted Boundary]：LLM 輸出參數與外部 Repository 腳本視為不受信任輸入。
-  4. 清楚標示：MCP 與 --plugin 只是能力選擇器，不是 Tenant ACL。
-【AI 繪圖/SVG Prompt】：
-"Multi-tenant security architecture diagram for AI agents. Outer layer: Trusted Job Controller managing credentials and cgroups limits (CPU, RAM, PID). Middle layer: Isolated Execution Capsule (container/gVisor sandbox) running Tiny-Agent CLI. Inner layer: Untrusted model outputs and untrusted code repository. Clear red security boundary fences, high contrast technical style on white."
-[IMAGE_PROMPT_END] -->
-<figure class="diagram-embed">
+<figure class="diagram-embed" id="fig-08-execution-capsule" aria-labelledby="fig-08-execution-capsule-caption">
     <img src="<!-- ASSET:08-execution-capsule.png -->" alt="多租戶沙盒 Execution Capsule 隔離與安全邊界架構圖" loading="lazy" />
-    <figcaption>圖 8.2：多租戶安全架構——透過 Execution Capsule 確立資源配額、網路出站與信任防線。</figcaption>
+    <figcaption id="fig-08-execution-capsule-caption">
+        圖 2：多租戶 Execution Capsule。憑證、資源配額、網路出站與行程樹終止都應由外層控制器強制執行。
+    </figcaption>
 </figure>
-
-<table>
-    <thead>
-        <tr><th>系統元件</th><th>信任等級</th><th>職責與安全邊界</th></tr>
-    </thead>
-    <tbody>
-        <tr><td><strong>Agent 核心程式碼</strong></td><td>🛡️ <strong>Trusted（部署假設）</strong></td><td>信任來自 pinned artifact、code review、tests、supply-chain controls 與受控 runtime image，不是因使用某種語言便自動可信。</td></tr>
-        <tr><td><strong>LLM 模型輸出</strong></td><td>⚠️ <strong>Untrusted</strong></td><td>Tool arguments 視為外部輸入。Built-in tools 在 Host 逐欄 guard。MCP adapter 目前只先確認 args 是 object，remote <code>inputSchema</code> 的完整驗證責任仍由 MCP server 承擔。</td></tr>
-        <tr><td><strong>外部 Repository 程式碼</strong></td><td>⚠️ <strong>Untrusted</strong></td><td>專案中的依賴腳本或測試指令可能包含惡意程式碼，嚴禁在宿主機直接裸跑。</td></tr>
-        <tr><td><strong>MCP 與 <code>--plugin</code></strong></td><td>🔧 <strong>Tool Adapter</strong></td><td>僅作為能力選擇器，<strong>絕不能當作多租戶授權（ACL）或安全沙盒</strong>。</td></tr>
-    </tbody>
-</table>
-
-<h2 id="multi-tenant">多租戶隔離：Execution Capsule（執行膠囊）</h2>
-<p>
-    若產品為不同客戶執行不可信 repository 與指令，單靠應用層路徑檢查不足以形成 tenant boundary。這是部署層責任。tiny-agent repo 未建立下列 <strong>Execution Capsule</strong>：
-</p>
 
 <ol>
-    <li><strong>資源配額</strong>：以 cgroup v2 限制 CPU、memory、I/O 與 process count。writable bytes/inodes 另由 bounded volume、filesystem/project quota 或 overlay 配額限制，不能把 inode quota 當成 cgroup controller。</li>
-    <li><strong>網路出站防護（Egress &amp; SSRF）</strong>：deny by default，阻斷 loopback、private、link-local、metadata（例如 AWS IMDS <code>169.254.169.254</code>）與未授權內網目的地，並重新驗證 DNS 與 redirect。</li>
-    <li><strong>生命週期終止</strong>：停止新權限並撤銷 credentials，送 TERM、等待固定 grace period、使用 cgroup kill，最後驗證 cgroup 為空。單靠對某個 PID 送 TERM→KILL 不保證沒有逃逸 descendants。</li>
+    <li><strong>資源與磁碟配額</strong>：以 cgroup v2 限制 CPU、記憶體、I/O 與行程數；可寫空間與 inode 則交由受限 volume 或檔案系統配額控制。</li>
+    <li><strong>網路出站防護</strong>：預設拒絕（deny by default），封鎖 loopback、內網區段與雲端中繼資料位址（如 <code>169.254.169.254</code>），並在 DNS 解析與轉址時重新檢查。</li>
+    <li><strong>徹底終止生命週期</strong>：先撤銷短效憑證，再對整個 cgroup 送出終止信號並確認行程群清空——只對單一 PID 送 <code>SIGKILL</code> 很容易留下逃逸的子行程。</li>
 </ol>
 
-<h2 id="hands-on">動手驗證 (Hands-on Lab)</h2>
+<h2 id="hands-on">動手跑一次全專案離線驗證</h2>
 <p>
-    在可信的開發 checkout 執行 repo 離線驗證。這些命令會執行專案程式碼。不要把它們直接套用到未隔離的敵對 repository：
+    在可信的開發目錄中，直接執行專案的離線測試入口與檢視一份隱藏驗證器：
 </p>
 
-<pre data-lang="sh"><code># 1. 執行全專案四語言離線單元測試與程式碼檢查
-make test
+<pre data-lang="sh"><code>make test
 make check
-
-# 2. 驗證教科書靜態網站建置與測試
-npm --prefix book run build
-npm --prefix book test
-
-# 3. 檢視 Eval Runner 的客觀驗證器實作
 cat eval/tasks/config-loader/verify.mjs</code></pre>
 
-<figure class="step-flow" id="fig-08-map" aria-labelledby="fig-08-map-caption">
-    <ol>
-        <li>
-            <span class="step-label">第一部｜最小閉環</span>
-            <p>無壓力環境・建立標準 Loop 與正規化</p>
-        </li>
-        <li class="step-arrow" aria-hidden="true">→</li>
-        <li>
-            <span class="step-label">第二部｜能力邊界</span>
-            <p>能力壓力・Tool 守衛與 Skill 漸進載入</p>
-        </li>
-        <li class="step-arrow" aria-hidden="true">→</li>
-        <li>
-            <span class="step-label">第三部｜可靠執行</span>
-            <p>失敗壓力・Durable WAL、復原與雙切點壓縮</p>
-        </li>
-        <li class="step-arrow" aria-hidden="true">→</li>
-        <li class="step-here">
-            <span class="step-label">第四部｜走向 Production</span>
-            <p>觀測與信任壓力・測試金字塔與執行膠囊</p>
-        </li>
-    </ol>
-    <figcaption id="fig-08-map-caption">全書工程學習地圖（完結收束版）。</figcaption>
-</figure>
-
-<p class="closure">
-    <strong>全書完結</strong>：一個小而深的 Agent Loop 核心，加上一份具明確 framing、復原語意與內部一致性檢查的 Durable Session——你已具備檢視現代 AI Agent 核心工程取捨的可追溯基礎。production isolation、authorization、audit 與 retention 仍由具體部署負責。
-</p>
-
 <aside class="note">
-    <strong>延伸閱讀</strong>　
-    <a href="https://github.com/geminixiang/tiny-agent/blob/main/eval/run.ts">Tiny-Agent 客觀評估器 <code>eval/run.ts</code></a>、
-    <a href="https://github.com/geminixiang/tiny-agent/blob/main/docs/multi-tenant-threat-model.md">多租戶安全威脅模型分析</a>、
-    <a href="https://github.com/geminixiang/tiny-agent/blob/main/docs/mcp-test-plan.md">MCP 測試規範手冊</a>、
-    <a href="https://platform.openai.com/docs/guides/evals">OpenAI Evals 指南</a>、
-    <a href="https://opentelemetry.io/docs/specs/otel/logs/">OpenTelemetry Logs 規格</a>、
-    <a href="https://modelcontextprotocol.io/specification/2025-06-18/server/tools">MCP Tools 規格</a>、
-    <a href="https://docs.kernel.org/admin-guide/cgroup-v2.html">Linux Kernel cgroup v2 文件</a>、
-    <a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html">AWS EC2 Instance Metadata 文件</a>。
+    <strong>延伸閱讀</strong>
+    <a href="https://github.com/geminixiang/tiny-agent/blob/main/eval/run.ts"><code>eval/run.ts</code></a>、
+    <a href="https://github.com/geminixiang/tiny-agent/blob/main/docs/multi-tenant-threat-model.md">多租戶威脅模型</a>、
+    <a href="https://github.com/geminixiang/tiny-agent/blob/main/docs/mcp-test-plan.md">MCP 測試規範</a>。
 </aside>
+
+<p class="bridge">
+    測試與沙盒劃清了品質與安全底線。但當 Agent 真正在線上跑起多輪工具呼叫、甚至在崩潰後復原時，我們要怎麼看見整條執行軌跡，又不會讓觀測系統說謊或外洩密鑰？最後一章我們進入 <strong>Committed Lifecycle 與 Phoenix 追蹤</strong>。
+</p>

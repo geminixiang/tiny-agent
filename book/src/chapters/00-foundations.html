@@ -1,19 +1,19 @@
 <p class="lead">
-    <strong>一句話掌握本章核心</strong>：在討論 Agent 之前，必須先釐清「模型實際收到什麼」。本章依序拆解 <strong>Token</strong>、<strong>Message</strong>、<strong>Context</strong>、<strong>Context Window</strong>、<strong>Tool Call</strong>、<strong>Session</strong> 與 <strong>Memory</strong>。讀完後，你將能清楚指出每一次 API 呼叫中，每一份資料究竟儲存在模型權重、應用程式記憶體，還是硬碟之中。
+    打開一個會讀檔、改程式、跑測試的 AI 工具時，很容易誤以為「模型本身就在電腦裡操作檔案」。其實恰好相反：模型只會根據這次收到的輸入算出下一個字，所有真正的檔案讀寫與指令執行，都發生在外層的應用程式。在寫下第一行 Agent 程式之前，我們先對齊一套工程共同語言。
 </p>
 
-<h2 id="mental-model">先建立清晰的系統心智模型</h2>
+<h2 id="mental-model">模型與 Host 的系統邊界</h2>
 <p>
-    在固定模型權重與推論設定下，可將大型語言模型（Large Language Model，LLM）視為一個<strong>不自行保存應用程式對話狀態的推論函式</strong>：輸入 Token 序列，計算下一個 Token 的條件機率分佈。這是設計 Runtime 時最純粹的工程抽象。實際取樣回覆可能略有不同，而部分 Provider API 也能在伺服器端保存或串接對話狀態。
+    在固定權重與推論設定下，可以把大型語言模型（LLM）視為一個<strong>不自行保存應用程式對話狀態的推論函式</strong>：輸入一段 Token 序列，輸出下一個 Token 的條件機率分佈。當我們在終端機裡感覺它「記得剛剛改了哪個檔案」，那是因為外層的 <strong>Host Application</strong> 把歷史訊息、工具定義與執行結果重新整理並送回模型。
 </p>
 <p>
-    產品中看似會流暢聊天、能讀寫專案檔案、能執行命令列的「AI」，本質上並非模型本身具備作業系統特權，而是外層的 <strong>Host Application</strong> 將模型、資料結構與系統呼叫（System Call）串接整合的成果。
+    對 tiny-agent 目前採用的 OpenRouter Chat Completions 配接器而言，模型能看見的資料完全取決於這一次請求送進去的內容——沒送進去的檔案、資料庫或環境變數，模型一概無從得知。這也是我們設計最小 Agent 時最清楚的起點；至於其他 API（例如支援 <code>previous_response_id</code> 的伺服器端對話狀態），則屬於另一種狀態管理取捨。
 </p>
 
 <figure class="diagram-embed" id="fig-00-system-boundary" aria-labelledby="fig-00-system-boundary-caption">
     <img src="<!-- ASSET:00-system-boundary.png -->" alt="LLM Host Application 與作業系統邊界圖" loading="lazy" />
     <figcaption id="fig-00-system-boundary-caption">
-        圖 1：LLM 與 Host Application 的系統邊界——在 tiny-agent 採用的 Chat Completions 架構中，作業系統副作用均由 Host 依已啟用工具與 Runtime Guard 代為執行。
+        圖 1：LLM 與 Host Application 的系統邊界。模型只產出文字與工具提議，所有作業系統副作用都由 Host 代為驗證與執行。
     </figcaption>
 </figure>
 
@@ -23,7 +23,7 @@
         <span>點擊開啟互動式架構圖</span>
     </button>
     <figcaption id="fig-00-tiny-ts-architecture-caption">
-        圖 2：tiny-ts 的完整系統架構。開啟後可縮放、搜尋元件、追蹤路徑與切換導覽視角。
+        圖 2：tiny-ts 系統全貌。讀完整本書的過程中，你可以隨時點開這張互動圖對照各模組的位置。
     </figcaption>
 </figure>
 
@@ -35,27 +35,14 @@
     <object data="/00-foundations/architecture/" type="text/html" aria-label="互動式 tiny-ts 系統架構圖"></object>
 </dialog>
 
-<pre data-lang="text"><code>使用者 (User)
-  ↓
-Host Application
-  ├─ 組合 Instructions、歷史對話、檢索資料與 Tool Definitions
-  ├─ 呼叫 Model API（送出 Active Context）
-  ├─ 驗證並執行 Model 請求的 Tool（發動 System Effects，如檔案讀寫或 Shell 執行）
-  └─ 保存 Transcript / Session（持久化狀態到硬碟）
-  ↓
-Model：根據本次有效 Context 計算下一個回覆或 Tool Call 提議</code></pre>
-
-<p>
-    對 tiny-agent 目前使用的 OpenRouter Chat Completions 配接器（Adapter）而言，模型可用的資料完全來自本次 Request 中的 Messages、Tool Definitions 與其他明確輸入。未送入的檔案系統、資料庫或環境變數，絕對不會憑空出現在 Context 中。這不是所有 API 的通則：例如 OpenAI Responses API 可用 <code>previous_response_id</code> 串接由 Provider 伺服器端管理的對話狀態，詳見 <a href="https://platform.openai.com/docs/guides/conversation-state">OpenAI Conversation State</a>。
-</p>
-
 <aside class="note">
-    <strong>工程抽象 vs. 物理現實</strong>　工程討論中常說「模型讀取檔案」或「模型選擇工具」，這是為了溝通便利的擬人化抽象。底層物理現實完全是矩陣乘法、機率取樣與 JSON Protocol 序列化。我們不需要先推導 Transformer 數學公式，就能以嚴謹的計算機科學思維設計出可靠的 Agent Runtime。
+    <strong>擬人化語言背後的物理現實</strong>
+    工程討論常說「模型讀了檔案」或「模型決定跑測試」，這只是溝通方便。底層發生的事永遠是機率取樣、JSON 序列化與 Host 發動的系統呼叫。看清這條界線，才不會把權限與安全寄託在模型的「自覺」上。
 </aside>
 
-<h2 id="recommended-video">推薦觀看：建立 LLM 的直觀理解</h2>
+<h2 id="recommended-video">先建立直覺：LLM 如何運作</h2>
 <p>
-    在深入探討 Token、Context 與推論生命週期前，推薦先觀看 3Blue1Brown 的視覺化解析。它能幫助你在腦中建立神經網路計算的具體直覺，之後再閱讀本章的工程定義時，更容易將「模型本身」與「外層 Agent 系統」清晰拆分。
+    如果你對神經網路如何逐字預測還沒有畫面，推薦先看 3Blue1Brown 的視覺化解析。有了模型內部計算的直覺後，接下來拆解「模型」與「外層 Agent 系統」的邊界會清楚許多。
 </p>
 <figure class="video-embed">
     <iframe width="560" height="315" src="https://www.youtube.com/embed/2eq-8GM2bhg?si=HhPCYKTCv8KqJxoX" title="YouTube video player" frameborder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe>
@@ -64,204 +51,103 @@ Model：根據本次有效 Context 計算下一個回覆或 Tool Call 提議</co
     </figcaption>
 </figure>
 
-<h2 id="tokens">Token：計算與計費的基本單位</h2>
+<h2 id="tokens">Token 與逐字生成帶來的工程後果</h2>
 <p>
-    <strong>TL;DR</strong>：模型不認識「字元」或「單字」，它處理的是經過 Tokenizer 切割後的整數識別碼（Token ID）。
-</p>
-
-<pre data-lang="text"><code>原始文字字串 → [ Tokenizer ] → Token IDs [15496, 11, 703] → [ Model ] → Output Token IDs → [ Decoder ] → 輸出文字字串</code></pre>
-
-<ul>
-    <li><strong>英文單字</strong>：常見單字通常是一個 Token（如 <code>apple</code>），罕見字或複合詞會被拆解為多個 Subwords。</li>
-    <li><strong>中文字詞</strong>：不保證「一字一 Token」。實際切分與數量取決於模型使用的 Tokenizer。</li>
-    <li><strong>非文字資料</strong>：程式碼縮排、JSON 標點符號、大型 Log 與 Base64 字串通常也會占用可觀 Token，程度仍依 Tokenizer 與資料內容而定。</li>
-    <li><strong>資源限制</strong>：Token 數量會影響 Context Window 用量、傳輸與推論延遲、以及依 Token 計費的 API 成本。排隊、模型、硬體與快取也會影響延遲。</li>
-</ul>
-
-<aside class="note">
-    <strong>Token Budget 餘裕原則</strong>　若模型的 Context Window 為 128k Tokens，輸入不能不加區分地塞滿 128k。應依該模型與 Endpoint 的文件，為最大輸出（部分模型另含 Reasoning Tokens）預留空間，並計入 Tool Schemas 與其他 Request 內容。預留量是應用程式策略，不存在跨 Provider 固定的 4k～8k 通則。
-</aside>
-
-<h2 id="generation">模型如何產生答案</h2>
-<p>
-    <strong>TL;DR</strong>：模型輸出是「逐字機率預測」，不是「資料庫查詢」。
-</p>
-<p>
-    模型每一步都根據目前已有的所有 Tokens（Prefix），計算下一個 Token 的條件機率分佈 <code>P(token | previous tokens)</code>，再由 Decoding Policy 取樣選出一個 Token，寫入序列後重複此迴圈，直到觸發停止符號（Stop Sequence）或達到最大長度上限。
+    模型不直接處理字元或單字，它處理的是 Tokenizer 切分後的整數序列（Token ID）。中文字詞不保證一字一 Token，程式碼縮排、JSON 標點與冗長日誌也都會吃掉可觀的額度。更重要的是，模型每一步都只根據前面的 Token 計算下一個字的機率分佈，這直接帶來三個工程上必須正視的現象：
 </p>
 
 <table>
     <thead>
-        <tr><th>核心現象</th><th>計算機科學成因</th><th>軟體工程對策</th></tr>
+        <tr><th>模型特性</th><th>背後成因</th><th>工程對策</th></tr>
     </thead>
     <tbody>
-        <tr><td><strong>可能產生幻覺 (Hallucination)</strong></td><td>模型追求機率分佈上的語意連貫，非事實查證</td><td>關鍵資訊必須依賴 Tool 讀取真實資料驗證</td></tr>
-        <tr><td><strong>上下文順序敏感 (Order Matters)</strong></td><td>自注意力機制（Self-Attention）受位置編碼強烈影響</td><td>關鍵 Instructions 與 Guardrails 應放置於顯著位置</td></tr>
-        <tr><td><strong>輸出具隨機性 (Non-deterministic)</strong></td><td>Temperature 取樣機制與分散式浮點數運算微小誤差</td><td>測試應驗證「資料契約 (Contract)」而非比對字串逐字相符</td></tr>
+        <tr><td><strong>會產生幻覺</strong></td><td>推論追求語意上最合理的續寫，而不是事實查核</td><td>關鍵狀態一律透過 Tool 讀取真實資料驗證，不信自述</td></tr>
+        <tr><td><strong>順序影響注意力</strong></td><td>自注意力機制受位置與上下文長度強烈影響</td><td>核心規範置頂，過長輸出必須截斷與摘要</td></tr>
+        <tr><td><strong>輸出具非確定性</strong></td><td>取樣機制與推論環境的浮點差異</td><td>自動化測試應驗證資料契約，而不是比對逐字相同</td></tr>
     </tbody>
 </table>
 
-<h2 id="messages">Prompt、Message 與 Transcript</h2>
+<h2 id="context">Context、Transcript 與視窗預算</h2>
 <p>
-    現代 LLM API（如 OpenAI, Anthropic）多採用具有「結構化角色」的 Message 陣列作為標準輸入：
-</p>
-
-<table>
-    <thead>
-        <tr><th>角色 (Role)</th><th>用途與語意</th><th>資料來源與信任等級</th></tr>
-    </thead>
-    <tbody>
-        <tr><td><code>system</code> / <code>developer</code></td><td>設定 Agent 核心身分、行為規範、工具使用守則</td><td>受信任的 Host Application</td></tr>
-        <tr><td><code>user</code></td><td>使用者輸入的指令、問題或外部事件</td><td>外部使用者（不受信任輸入）</td></tr>
-        <tr><td><code>assistant</code></td><td>模型先前的推論回應或發起的 Tool Call 請求</td><td>LLM 生成輸出（待驗證）</td></tr>
-        <tr><td><code>tool</code></td><td>對應 Tool Call 執行後的觀測結果或錯誤文字</td><td>Host Tool Adapter 產生。內容仍可能來自不受信任的檔案、行程或遠端服務</td></tr>
-    </tbody>
-</table>
-
-<p>
-    <strong>三者名詞釐清</strong>：
-</p>
-<ul>
-    <li><strong>Prompt</strong>：指送入模型的所有輸入集合（包含 Instructions、對話歷史與 Tool 定義）。</li>
-    <li><strong>Transcript</strong>：在記憶體或硬碟中，依照嚴格時序 append-only 累積的 Message 歷史陣列。</li>
-    <li><strong>Role Invariant</strong>：Host 必須維持 Message 序列合法。例如：Assistant 一輪發出的每個 Tool Call，都必須有相同 <code>tool_call_id</code> 的 Tool Result。完成這組 Calls 前不可插入無關的新對話。</li>
-</ul>
-
-<h2 id="context">Context 到底是什麼</h2>
-<p>
-    <strong>Context 是模型在單次推論當下，暫存於其計算視窗中的「全部有效輸入集合」。</strong>
+    在多輪對話裡，我們常把「畫面上的聊天紀錄」和「模型這次收到的輸入」混在一起，但兩者其實不是同一件事。<strong>Transcript</strong> 是系統按時間順序累積的結構化訊息序列（分為 <code>system</code>、<code>user</code>、<code>assistant</code>、<code>tool</code> 四種角色）；而 <strong>Active Context</strong> 才是這一次 API 請求真正放進模型視窗裡的集合，包含系統指令、工具定義與選入的對話片段。
 </p>
 
 <figure class="diagram-embed" id="fig-00-context-boundary" aria-labelledby="fig-00-context-boundary-caption">
     <img src="<!-- ASSET:00-context-boundary.png -->" alt="Active Context 視窗 vs 外部儲存邊界對比圖" loading="lazy" />
     <figcaption id="fig-00-context-boundary-caption">
-        圖 3：可見 Context 與外部儲存的邊界——未被 Host 明確投影進本次推論 Request 的資料，模型一概不知。
+        圖 3：可見 Context 與外部儲存的邊界。沒有被 Host 投影進本次請求的資料，對模型而言就像不存在。
     </figcaption>
 </figure>
 
 <div class="compare">
     <section>
-        <h3>在 Active Context 裡（模型看得見）</h3>
+        <h3>模型這次看得見</h3>
         <ul>
-            <li>本次 Request 明確送入的 System Prompt</li>
-            <li>目前選入對話歷史中的 Messages</li>
-            <li>本次提供給模型的 Tool JSON Schemas</li>
-            <li>剛由 Host 執行並寫回的 Tool Result</li>
+            <li>本次送入的 System Prompt 與專案規則</li>
+            <li>目前選入的對話歷史與摘要</li>
+            <li>本次啟用的 Tool JSON Schemas</li>
+            <li>Host 剛執行完寫回的 Tool Result</li>
         </ul>
     </section>
     <section>
-        <h3>不在 Active Context 裡（模型完全看不見）</h3>
+        <h3>模型完全看不見</h3>
         <ul>
-            <li>本機硬碟中存在但尚未被 <code>read</code> 的檔案</li>
-            <li>資料庫中存在但尚未被查詢的記錄</li>
-            <li>上一個已結束 Process 的記憶體狀態</li>
-            <li>被 Compaction（歷史壓縮）移出視窗的原始對話</li>
+            <li>磁碟上還沒被 <code>read</code> 讀過的檔案</li>
+            <li>上一個已結束行程的記憶體狀態</li>
+            <li>被歷史壓縮移出視窗的舊對話原文</li>
+            <li>沒寫進請求裡的環境變數與資料庫</li>
         </ul>
     </section>
 </div>
 
-<h2 id="context-window">Context Window 與 Token Budget</h2>
 <p>
-    <strong>Context Window</strong> 是模型單次 Request 能處理的 Token 上限。OpenAI 與 Anthropic 的官方文件均說明，輸入、輸出，以及適用時的 Reasoning Tokens、Tool Definitions 與 Tool Results 都可能計入此上限。其分配可簡化為以下約束：
+    <strong>Context Window</strong> 決定了單次請求能容納的輸入、輸出（以及適用時的推理 Token）總上限。工程上不是「能塞多滿就塞多滿」：塞爆會直接報錯，塞進大量無關雜訊則會稀釋模型對核心規則的注意力。這也是為什麼後面章節會圍繞四個手段打轉：<strong>精準篩選</strong>、<strong>漸進載入（Skills）</strong>、<strong>輸出邊界截斷</strong>與<strong>歷史壓縮（Compaction）</strong>。
 </p>
 
-<pre data-lang="text"><code>System Instructions + Conversation Messages + Tool Definitions + Retrieved Docs + Max Output Tokens ≤ Context Window Limit</code></pre>
-
-<p>
-    在系統工程中，並非「Context 越大塞越多越好」。超過上限會引發截斷錯誤。而在上限內塞入過多雜訊則會導致<strong>注意力稀釋（Needle In A Haystack 效應）</strong>，使模型遺漏核心規則。
-</p>
-
-<table>
-    <thead>
-        <tr><th>Context 管理手法</th><th>工程目標</th><th>具體作法</th></tr>
-    </thead>
-    <tbody>
-        <tr><td><strong>Selection（精準篩選）</strong></td><td>降低雜訊，提升注意力集中度</td><td>只注入與當前任務高度相關的指令與檔案片段</td></tr>
-        <tr><td><strong>Progressive Loading（漸進載入）</strong></td><td>節省初始 Token，按需付費</td><td>啟動時僅載入 Skill 名稱，被觸發時才載入詳細文件</td></tr>
-        <tr><td><strong>Compaction（上下文壓縮）</strong></td><td>突破長對話 Window 限制</td><td>將舊對話摘要為結構化 Facts，移除非關鍵中間過程</td></tr>
-        <tr><td><strong>Bounding（輸出邊界保護）</strong></td><td>防止單一 Tool 撐爆 Window</td><td>截斷過長的 Bash 輸出與巨大檔案內容</td></tr>
-    </tbody>
-</table>
+<aside class="note">
+    <strong>Prompt Cache 不會擴大視窗容量</strong>
+    命中快取能省下重複前綴的計算時間與費用，但快取掉的 Token 依然計入 Context Window 上限，並不會替你多出空間。
+</aside>
 
 <h2 id="tools">Tool Call：模型提議，Host 執行</h2>
 <p>
-    <strong>重要原則</strong>：Tool Call 是結構化的工具呼叫提議。只有在 Provider 與模型支援且啟用 Strict Mode 時，才可期待參數可靠遵循 Schema。tiny-agent 目前的 Chat Completions Tool Definitions 未啟用 <code>strict: true</code>，因此 Host 仍須解析並驗證所有參數。模型<strong>沒有直接取得作業系統執行權限</strong>，真正的副作用由 Host 發動。參見 <a href="https://platform.openai.com/docs/guides/function-calling#strict-mode">OpenAI Function Calling：Strict Mode</a>。
+    當模型想讀一個檔案時，它做的不是開啟檔案描述子，而是回傳一段結構化的呼叫提議（例如 <code>read</code> 搭配 <code>path</code>）。Host 收到後必須先確認該工具在本次允許清單內、參數型別合法，再發動真正的作業系統呼叫，最後把結果包成 <code>role: "tool"</code> 訊息寫回對話，模型要到<strong>下一次請求</strong>才看得到這份結果。
 </p>
-
-<pre data-lang="text"><code>1. Host 送入定義  ───→  提供 read(path: string) 的 JSON Schema
-                             ↓
-2. Model 發起提議  ───→  回傳結構化 JSON：{ name: "read", arguments: { path: "main.go" } }
-                             ↓
-3. Host 驗證派發  ───→  檢查 Plugin Allowlist、參數為 JSON Object 與 Built-in 欄位型別
-                             ↓
-4. Host 發動 Effect ──→  呼叫 OS System Call 讀取檔案
-                             ↓
-5. Host 寫回結果  ───→  以 role: "tool" 訊息將檔案內容 Append 回 Transcript
-                             ↓
-6. Model 下次可見  ───→  模型在下一個 Request 才能根據內容進行推理</code></pre>
-
-<aside class="note">
-    <strong>tiny-agent 的實際安全邊界</strong>　CLI 只限制本次啟用哪些 Plugin，Built-in Tools 也會驗證參數型別。但 File Tools 接受 Working Directory 外的絕對路徑與 Symlink，<code>bash</code> 也不是 OS Sandbox。若處理敵對程式碼或多租戶工作，必須由部署層另建 Container、VM、gVisor 或其他 Execution Capsule。
-</aside>
-
-<h2 id="state">狀態解構：Model、Session 與 Memory</h2>
 <p>
-    在資工系統設計中，切忌將所有儲存抽象籠統稱為「記憶」。必須嚴格區分每一種狀態的儲存媒介與生命週期：
+    這個「提議與執行分離」的結構非常重要。tiny-agent 的內建工具會驗證參數型別，但檔案工具允許存取工作目錄以外的路徑，<code>bash</code> 也不是作業系統沙盒；如果任務涉及不可信程式碼或多租戶隔離，真正的防線必須建在外層容器或虛擬機。
+</p>
+
+<h2 id="state">把「記憶」拆回四種具體狀態</h2>
+<p>
+    討論 Agent 時，「記憶」是最容易造成誤解的詞。把它拆回儲存媒介與生命週期，系統設計就會立刻清楚：
 </p>
 
 <table>
     <thead>
-        <tr><th>概念名詞</th><th>本質定義</th><th>儲存媒介</th><th>生命週期 (Lifecycle)</th></tr>
+        <tr><th>狀態層次</th><th>存在哪裡</th><th>什麼時候消失或改變</th></tr>
     </thead>
     <tbody>
-        <tr><td><strong>Model Weights</strong></td><td>神經網路訓練權重</td><td>GPU VRAM / Provider 伺服器</td><td>長久固定，推論時不改變</td></tr>
-        <tr><td><strong>Active Context</strong></td><td>當前單次推論可引用的 Token 集合</td><td>Inference Runtime。Provider 可能另有不受應用程式控制的快取或對話狀態</td><td>應用程式不可假設下次 Request 能直接取用，須依 Endpoint 的狀態契約</td></tr>
-        <tr><td><strong>In-memory Transcript View</strong></td><td>Runtime 當下使用的結構化 Message 串列</td><td>Host Process Heap Memory</td><td>Process 結束即消失，但可由 Durable Session 重建</td></tr>
-        <tr><td><strong>Durable Session</strong></td><td>支援 Crash Recovery 的交易記錄</td><td>本機磁碟（JSONL WAL 檔案）</td><td>持久儲存，支援跨 Process 復原</td></tr>
-        <tr><td><strong>Memory Service</strong></td><td>跨任務的長期事實或偏好索引</td><td>例如關聯式、文件、向量或 Key-Value Store，也可由檔案或 Provider Service 實作</td><td>依產品政策跨 Session 或專案保存</td></tr>
+        <tr><td><strong>Model Weights</strong></td><td>推論伺服器的 GPU</td><td>推論期間固定不變，不會記住你的專案</td></tr>
+        <tr><td><strong>Active Context</strong></td><td>單次推論請求的視窗</td><td>每次請求由 Host 重新投影，受限於視窗上限</td></tr>
+        <tr><td><strong>Durable Session</strong></td><td>本機磁碟的 JSONL 紀錄</td><td>跨行程持久保存，用於續接對話與崩潰復原</td></tr>
+        <tr><td><strong>Memory Service</strong></td><td>外部資料庫或索引</td><td>跨多個 Session 保存長期偏好與事實（tiny-agent 核心刻意不內建）</td></tr>
     </tbody>
 </table>
 
-<h2 id="failure-modes">六個常見的觀念誤解 (Pitfalls)</h2>
-<table>
-    <thead>
-        <tr><th>常見錯誤直覺</th><th>系統工程真實情況</th></tr>
-    </thead>
-    <tbody>
-        <tr><td>❌ 「模型知道專案裡的所有檔案」</td><td>✅ 模型只知道本次 Request 送進去的檔案，其餘必須透過 Tool 讀取。</td></tr>
-        <tr><td>❌ 「UI 畫面上看得到的訊息，模型都看得到」</td><td>✅ UI 呈現的是歷史儲存，送入模型前可能已經過裁切、篩選或摘要。</td></tr>
-        <tr><td>❌ 「有了 JSON Schema 就能保證安全」</td><td>✅ Schema 或 Strict Mode 只處理結構契約。權限、路徑、Shell 與網路政策必須由 Host / Deployment Guard 負責。tiny-agent 目前不做 CWD Containment。</td></tr>
-        <tr><td>❌ 「Prompt Caching 能擴大 Context 容量」</td><td>✅ 快取只降低重複 Prefix 的運算時間與計費，無法突破 Context Window 物理上限。</td></tr>
-        <tr><td>❌ 「模型說它已經修改好檔案，代表檔案已修改」</td><td>✅ 應核對 Host 實際派發的 Tool、目標路徑、執行結果與後續讀取或測試。Tool Result 比模型自述更可稽核，但不是單獨且充分的真實性證明。</td></tr>
-        <tr><td>❌ 「Process 崩潰重啟後，可以直接重放所有動作」</td><td>✅ 外部副作用（如寫檔、發 API）狀態未知，未經安全檢查重放會引發嚴重重複副作用。</td></tr>
-    </tbody>
-</table>
-
-<h2 id="check-yourself">自我檢查 (Review Questions)</h2>
+<h2 id="check-yourself">讀完這章，試著回答這三個問題</h2>
 <ol>
-    <li>硬碟中存在但未被 Tool 讀取的檔案，是否存在於模型的 Active Context 中？</li>
-    <li>Provider 的 Prompt Cache 命中時，會不會釋放 Context Window 的可用容量？</li>
-    <li>Tool Call 回傳的 arguments 參數，在 Host 端可以直接信任並執行嗎？為什麼？</li>
-    <li>Transcript、Active Context 與 Durable Session 這三者在生命週期上有何本質區別？</li>
-    <li>當模型輸出「測試已全數通過」時，Host 端應依據什麼證據確認真實性？</li>
+    <li>如果 Prompt Cache 命中率高達 90%，我們還需要對長對話做歷史壓縮嗎？為什麼？</li>
+    <li>模型在回覆裡寫著「測試已經全部通過」，為什麼 Host 不能只憑這句話就認定任務成功？</li>
+    <li>為什麼我們必須把「UI 畫面上看得到的歷史」和「模型這次收到的 Active Context」視為兩件事？</li>
 </ol>
 
 <aside class="note">
-    <strong>解答速查</strong>　
-    1. 否，模型不可見。
-    2. 不會，仍佔用 Window 空間。
-    3. 不可信任，必須做 Runtime Validation 防禦注入與越權。
-    4. In-memory Transcript View 存在 Process 記憶體。Active Context 是本次推論選入的內容。Durable Session 則以磁碟 JSONL Facts 支援跨 Process 重建。
-    5. 應檢查實際執行的命令、Exit Status、stdout/stderr、測試選取範圍與必要的獨立驗證。Exit Code 0 只表示該命令依自身契約成功退出。
-</aside>
-
-<aside class="note">
-    <strong>官方延伸閱讀</strong>　
-    <a href="https://platform.openai.com/docs/guides/conversation-state#managing-the-context-window">OpenAI：Managing the Context Window</a>、
-    <a href="https://docs.anthropic.com/en/docs/build-with-claude/context-windows">Anthropic：Context Windows</a>、
-    <a href="https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching">Anthropic：Prompt Caching</a>。快取 Token 仍計入 Context Window，不會釋放容量。
+    <strong>延伸閱讀</strong>
+    <a href="https://platform.openai.com/docs/guides/conversation-state">OpenAI Conversation State</a>、
+    <a href="https://docs.anthropic.com/en/docs/build-with-claude/context-windows">Anthropic Context Windows</a>、
+    <a href="https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching">Anthropic Prompt Caching</a>。
 </aside>
 
 <p class="bridge">
-    釐清了基礎概念後，我們知道：在本專案的工程抽象中，Model 負責推論。Host 掌控 Transcript、執行 Tool 並產生副作用。Session 負責持久化狀態。下一章會以教學用的 <strong>Canonical Agent Loop</strong> 串起這些角色。
+    共同語言對齊之後，我們已經清楚模型、Host 與儲存各自扮演什麼角色。下一章我們直接進入最小閉環，看看不到五十行的核心迴圈如何把一個純推論模型變成會動手工作的 Agent。
 </p>

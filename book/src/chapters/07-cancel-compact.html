@@ -1,160 +1,128 @@
 <p class="lead">
-    <strong>一句話掌握本章核心</strong>：取消（Cancellation）不是單純「把 Promise 拋棄」，而是必須遵循 <strong>先記 Abort 意圖再發送中斷信號</strong> 的順序。歷史壓縮（Compaction）則透過本文所稱的 <strong>雙切點（Two-Cut）</strong> 交易縮減 Active Context，同時保留原始 message facts 供復原與一致性稽核。
+    在互動式終端機裡，兩個看似無關的需求其實共享同一套紀律：使用者在模型思考或工具執行到一半時按下 <code>Esc</code>，以及對話跑了幾十輪後需要把歷史壓縮回視窗內。兩者如果沒有對齊持久層邊界，都會留下半殘的 Transcript 或無法解釋的競爭結果。
 </p>
 
-<h2 id="abort-order">中斷的正確順序：先持久化意圖，再發送信號</h2>
+<h2 id="abort-order">取消的順序不能反：先落盤，再發信號</h2>
 <p>
-    設想情境：工程師在 <code>bash deploy.sh</code> 執行時按下了 <code>Esc</code>。如果系統直接呼叫 <code>abortController.abort()</code> 卻未先寫入磁碟，一旦行程在此刻崩潰，重啟後系統完全不知道使用者曾要求中斷，可能會誤判為未知錯誤而發起重試。
+    處理取消最直覺的寫法是立刻呼叫 <code>abortController.abort()</code>。但如果還沒把取消意圖寫進 Session 就先中斷，萬一行程在那一瞬間崩潰，重開後的 Reducer 完全不知道使用者按過 <code>Esc</code>，反而可能把未結算的模型請求當成意外中斷而自動重試。
+</p>
+<p>
+    tiny-agent 因此規定一條硬順序：<strong>先 <code>append(abortRequested)</code> 成功，再觸發 <code>AbortSignal</code></strong>。接著交由統一的 <code>driveSession()</code> 依目前階段收尾——取消進行中的 HTTP 請求、替已啟動卻被中斷的工具補寫 <code>interrupted</code>、替尚未啟動的同輪工具補寫 <code>aborted</code>，最後才寫入 <code>operationFinished(aborted)</code>。
 </p>
 
-<!-- [IMAGE_PROMPT_START]
-【圖片位置】：07-cancel-compact / Abort 循序寫入與 Phase 分流架構圖
-【圖片形式】：循序狀態與競爭分流圖 (Sequence & Race Resolution Diagram)
-【核心概念】：Abort 正確順序（先落盤 abortRequested 再發送信號）與 Abort Race 序列化
-【視覺元素】：
-  1. 步驟 1 (最優先): 寫入 `abortRequested` 至 JSONL WAL 落盤。
-  2. 步驟 2: 發送 AbortSignal 給當前 Phase (Model / Tool / Compaction)。
-  3. 步驟 3: 補齊未完成的 Synthetic 狀態（Open Attempt 寫 `stepFailed(aborted)`，未完成 Tool 寫 `interrupted`）。
-  4. 步驟 4: 寫入 `operationFinished(aborted)` 終局。
-  5. 側邊標示 [Abort Race 裁決]：若 Settlement 先落盤，則 Abort 不改寫成功結果。若 Abort 先落盤，遲到的成功回應一律作廢。
-【AI 繪圖/SVG Prompt】：
-"High-contrast technical sequence diagram of AI Agent cancellation and Abort Race handling. Step 1: Append 'abortRequested' fact to durable JSONL WAL on disk. Step 2: Propagate AbortSignal to active workers (Model API, Child Process, Compaction). Step 3: Reconcile synthetic entries (mark tool as interrupted). Step 4: Finalize operation as 'aborted'. High-contrast modern vector art on white background."
-[IMAGE_PROMPT_END] -->
-<figure class="diagram-embed">
+<figure class="diagram-embed" id="fig-07-abort-race" aria-labelledby="fig-07-abort-race-caption">
     <img src="<!-- ASSET:07-abort-race.png -->" alt="Abort 循序寫入與 Phase 分流及 Race 仲裁架構圖" loading="lazy" />
-    <figcaption>圖 7.1：Abort 循序寫入與 Phase 分流——先記錄中斷意圖再發送信號，精確仲裁並行競爭。</figcaption>
+    <figcaption id="fig-07-abort-race-caption">
+        圖 1：取消順序與競爭仲裁。先記錄 <code>abortRequested</code> 再送出中斷信號，確保無論行程是否崩潰都有一致結果。
+    </figcaption>
 </figure>
 
-<pre data-lang="text"><code># 概念偽碼。TypeScript 實際介面名稱是 session.append(...)
-1. 持久化中斷意圖 ──→ append(abortRequested) 完成
-                           ↓
-2. 發送中斷信號   ──→ 向當前 Model API / Bash Child Process 傳遞 AbortSignal
-                           ↓
-3. 補齊結構化狀態 ──→ 將未完成的 Tool 標記為 interrupted，保持 Transcript 合法
-                           ↓
-4. 寫入終局記錄   ──→ append(operationFinished: aborted)
-                           ↓
-5. 釋放本次資源   ──→ 關閉 Session/連線。已完成 bg start 的行程需另行 bg stop 或由部署 supervisor 清理</code></pre>
-
-<h2 id="phase-routing">Cancellation 依 Phase 精準分流</h2>
-<table>
-    <thead>
-        <tr><th>當前運行階段 (Phase)</th><th>具體中斷動作 (Signal Action)</th><th>Durable WAL 狀態修復 (Reconciliation)</th></tr>
-    </thead>
-    <tbody>
-        <tr><td><strong>Model Phase</strong></td><td>透過 <code>AbortSignal</code> 取消進行中的 Provider HTTP request</td><td>將未結算的 Attempt 標記為 <code>stepFailed(aborted)</code></td></tr>
-        <tr><td><strong>Tool Phase</strong></td><td>將 <code>AbortSignal</code> 傳給當前 Tool。foreground <code>bash</code> 交由 Node child-process API 中斷。本路徑沒有通用的 TERM→grace→KILL process-tree supervisor。<code>bg stop</code> 是另一條具兩階段 signal 的管理路徑。</td><td>已啟動的 Tool 補寫 <code>interrupted</code>。同一 assistant response 中尚未啟動的 calls 補寫 <code>aborted</code></td></tr>
-        <tr><td><strong>Compaction Phase</strong></td><td>中斷摘要生成請求</td><td>關閉當前 Compaction Attempt，結束該 Operation</td></tr>
-    </tbody>
-</table>
-
-<h2 id="race">Abort Race 競爭條件的裁決鐵律</h2>
+<h2 id="race">Abort Race：誰先跨過結算邊界，誰就贏</h2>
 <p>
-    當使用者中斷與模型/工具回傳互相競爭時，關鍵不是牆鐘上的「同一毫秒」，而是 durable append 與 serialized settlement 的先後：
+    網路回應抵達與使用者按下 <code>Esc</code> 可能幾乎同時發生。這裡沒有必要比牆鐘毫秒，tiny-agent 在 TypeScript 裡透過 <code>settleOperation()</code>（其餘語言則以互斥鎖保護的條件寫入達成同樣效果）把「結算」序列化成明確的勝負邊界：
 </p>
 
 <table>
     <thead>
-        <tr><th>競爭勝出方</th><th>判決條件</th><th>最終歷史呈現</th></tr>
+        <tr><th>競爭結果</th><th>發生條件</th><th>系統最終狀態</th></tr>
     </thead>
     <tbody>
-        <tr><td><strong>成功結算先完成，active 已解除</strong></td><td>結果已 append，且該 active operation 已由 settlement 清除</td><td>後到的 Abort 找不到 active operation，不改寫既有結果。Runtime 可依既有狀態繼續。</td></tr>
-        <tr><td><strong><code>abortRequested</code> 先落盤</strong></td><td>中斷意圖已成功寫入 WAL</td><td><strong>遲到的成功回應一律作廢丟棄</strong>，該操作嚴格記錄為 <code>aborted</code>。</td></tr>
+        <tr><td><strong>正常結算勝出</strong></td><td>回應已進入結算並清除 <code>active</code>，取消才到</td><td>取消找不到進行中的操作，不會覆寫既已成立的結果。</td></tr>
+        <tr><td><strong>取消意圖勝出</strong></td><td><code>abortRequested</code> 已先落盤</td><td>就算模型或工具在半秒後才傳回成功結果，也一律作廢丟棄，忠實記錄為 <code>aborted</code>（TypeScript 參考實作仍會將已回報的 Usage 記帳）。</td></tr>
     </tbody>
 </table>
 
-<h2 id="compaction">Compaction 歷史壓縮：雙切點（Two-Cut）架構</h2>
+<aside class="note">
+    <strong>前景 <code>bash</code> 與背景 <code>bg</code> 的中斷差異</strong>
+    按 <code>Esc</code> 時，TypeScript 的前景 <code>bash</code> 透過 Node <code>exec</code> 傳遞 <code>AbortSignal</code> 終止子行程（不另做行程樹監管）；Go、Python 與 Rust 則將前景 <code>bash</code> 放進獨立的 process group，取消或逾時時直接對該群組送出 <code>SIGKILL</code>。先前透過 <code>bg start</code> 啟動的背景伺服器不會隨單次取消關閉，需主動呼叫 <code>bg stop</code>（先 <code>SIGTERM</code>、寬限後 <code>SIGKILL</code>）；但當 CLI 正常結束時，四個語言版本都會自動清理該行程所啟動的背景伺服器。
+</aside>
+
+<h2 id="compaction">雙切點（Two-Cut）歷史壓縮</h2>
 <p>
-    <strong>重要觀念</strong>：目前的 Compaction 不會從 Session JSONL 中刪除舊 message facts。它建立新的摘要節點（Checkpoint）來縮減 Active Context。這是現行格式行為，不代表跨備份、retention policy 或儲存媒體的「永存」承諾。
+    對話變長時，如果直接把舊訊息刪掉，磁碟上的復原與稽核脈絡就斷了；如果什麼都不壓，Active Context 遲早撞上視窗上限。tiny-agent 用<strong>雙切點壓縮</strong>把兩種需求徹底分開：
 </p>
 
-<!-- [IMAGE_PROMPT_START]
-【圖片位置】：07-cancel-compact / 雙切點 (Two-Cut) 歷史壓縮示意圖
-【圖片形式】：雙軌對齊切點架構圖 (Two-Track Partition Diagram)
-【核心概念】：Active-Context Cut（模型視角）與 Durable Source Partition（審計視角）的精確對齊
-【視覺元素】：
-  1. 原始事件流：Entry 1, Entry 2 ... Entry N-6 (User boundary) ... Entry N。
-  2. 上軌 [Track 1: Active-Context Cut (模型視角)]：
-     - 切點前：送入模型生成 Summary 文字。
-     - 壓縮後：Active Context 僅包含 [New Summary] + [Retained Messages N-5..N]。
-  3. 下軌 [Track 2: Durable Source Partition (審計/復原視角)]：
-     - 切點前：記錄為 compactedEntryIds + 計算 sourceDigest 雜湊。
-     - 切點後：記錄為 retainedEntryIds。
-     - 原始 Facts 完整留存在磁碟 JSONL 中。
-【AI 繪圖/SVG Prompt】：
-"Two-track technical partitioning diagram for LLM context compaction. Top track labeled 'Track 1: Active-Context Cut (Model Visibility)' showing messages 1 to N-6 summarized into a single 'Summary Block' followed by 'Retained Tail N-5..N'. Bottom track labeled 'Track 2: Durable Source Partition (Audit & Recovery)' showing exact UUID lists and sourceDigest. High-contrast engineering textbook style."
-[IMAGE_PROMPT_END] -->
-<figure class="diagram-embed">
-    <img src="<!-- ASSET:07-two-cut-compaction.png -->" alt="歷史壓縮雙切點 (Two-Cut) 軌道示意圖" loading="lazy" />
-    <figcaption>圖 7.2：本文所稱的雙切點（Two-Cut）歷史壓縮——縮減推論視窗，並以來源 ID partition 與 digest 檢查內部一致性。</figcaption>
+<figure id="fig-07-two-cut-compaction" aria-labelledby="fig-07-two-cut-compaction-caption">
+    <div class="compare">
+        <section>
+            <h3>上軌：Active-Context Cut（模型視窗）</h3>
+            <ul>
+                <li>保留最近 6 則並往前對齊最近的 <code>user</code> 邊界（<code>eN-5 … eN</code>）</li>
+                <li>切點前內容（含前次摘要）濃縮成單一 <code>[Compacted history]</code> 摘要</li>
+                <li>下次模型請求只送入「摘要 + 保留尾端」</li>
+            </ul>
+        </section>
+        <section>
+            <h3>下軌：Durable Source Partition（磁碟保存）</h3>
+            <ul>
+                <li>先寫入 <code>compactionStarted</code>，以 UUIDv7 鎖定 <code>compactedEntryIds</code> 與 <code>retainedEntryIds</code></li>
+                <li>計算並記錄來源雜湊 <code>sourceDigest</code>（<code>sha256:…</code>）確保來源不可漂移</li>
+                <li>成功後 append <code>compaction</code> entry；磁碟原始紀錄完整保留不刪除</li>
+            </ul>
+        </section>
+    </div>
+    <figcaption id="fig-07-two-cut-compaction-caption">
+        圖 2：雙切點壓縮對照。上軌縮減模型實際看見的 Active Context，下軌在 append-only 紀錄中以 UUIDv7 完整鎖定來源分割與摘要雜湊。
+    </figcaption>
 </figure>
 
 <figure class="data-anim" id="fig-07-compact-flow" aria-labelledby="fig-07-compact-flow-caption">
     <ol class="anim-track">
         <li class="anim-node s1">
-            <span class="anim-title">active context（壓縮前）</span>
+            <span class="anim-title">壓縮前視窗</span>
             <span class="anim-data"><span class="chip drop">e1</span><span class="chip drop">e2</span><span class="chip drop">…</span><span class="chip drop">eN-6</span><span class="chip keep">eN-5</span><span class="chip keep">…</span><span class="chip keep">eN</span></span>
         </li>
         <li class="anim-arrow a1" aria-hidden="true">→</li>
         <li class="anim-node s2">
-            <span class="anim-title">找切點</span>
-            <span class="anim-data">保留最近 6 則 message，再往前推到 user boundary。找不到就放棄本次 compact</span>
+            <span class="anim-title">對齊 user 邊界</span>
+            <span class="anim-data">保留最近 6 則並往前找 user 邊界，避免拆散問答</span>
         </li>
         <li class="anim-arrow a2" aria-hidden="true">→</li>
         <li class="anim-node s3">
-            <span class="anim-title">model 產生 summary</span>
-            <span class="anim-data">切點之前的 entries（+ prior summary）→ 一則摘要文字</span>
+            <span class="anim-title">生成摘要</span>
+            <span class="anim-data">把切點前內容（含前次摘要）濃縮成決策、變更與下一步</span>
         </li>
         <li class="anim-arrow a3" aria-hidden="true">→</li>
         <li class="anim-node s4">
             <span class="anim-title">寫入 durable facts</span>
-            <span class="anim-data"><code>compactionStarted</code> 記錄 partition/digest。<code>compaction</code> entry 保存 summary + retainedTail（原始 facts 仍在 append-only log）</span>
+            <span class="anim-data">先記 <code>compactionStarted</code>，成功後寫入 <code>compaction</code> entry</span>
         </li>
         <li class="anim-arrow a4" aria-hidden="true">→</li>
         <li class="anim-node s5">
-            <span class="anim-title">active context（壓縮後）</span>
-            <span class="anim-data"><span class="chip keep">summary</span><span class="chip keep">eN-5</span><span class="chip keep">…</span><span class="chip keep">eN</span> → 下一次 model request 只看這些</span>
+            <span class="anim-title">壓縮後視窗</span>
+            <span class="anim-data"><span class="chip keep">summary</span><span class="chip keep">eN-5</span><span class="chip keep">…</span><span class="chip keep">eN</span>（原始紀錄仍在磁碟）</span>
         </li>
     </ol>
     <figcaption id="fig-07-compact-flow-caption">
-        動圖 4：一次 <code>/compact</code> 的資料流。淡出的標籤僅移出 Active Context。在目前未執行 retention/deletion 的 Session 檔中，原始 facts 仍保留。
+        動圖 1：一次壓縮的資料流。舊訊息只是退出下一次模型請求的視窗，並未從 Session 檔案中被刪除。
     </figcaption>
 </figure>
 
-<h2 id="two-boundaries">雙切點（Two-Cut）的嚴格定義</h2>
-<p>
-    Schema 上刻意把「開始時鎖定的來源 partition」和「成功後產生的 checkpoint」分開：<code>compactionStarted</code> 是 durable intent 與 source digest。<code>compaction</code> entry 是 summary 結果與可直接重建 Active Context 的 retained tail。這讓每個欄位都有明確用途，也避免把審計欄位和模型摘要結果混在同一個節點。
-</p>
-<table>
-    <thead>
-        <tr><th>切點維度</th><th>主要服務對象</th><th>運作機制與邊界保證</th></tr>
-    </thead>
-    <tbody>
-        <tr><td><strong>Track 1: Active-Context Cut</strong></td><td><strong>LLM 大腦（推論視窗）</strong></td><td>保留最近至少 6 則訊息，並自動向前尋找 <code>user</code> 邊界（避免拆散單次完整問答）。前次產生的舊 Summary 會參與本次新摘要的計算。</td></tr>
-        <tr><td><strong>Track 2: Durable Source Partition</strong></td><td><strong>一致性稽核與 Crash Recovery</strong></td><td><code>compactionStarted</code> 記錄 <code>compactedEntryIds</code>、<code>retainedEntryIds</code> 與 <code>sourceDigest</code>。<code>compaction</code> entry 則記錄 <code>summary</code>、<code>compactedThroughEntryId</code> 與 materialized <code>retainedTail</code>。Reducer 可偵測內容、順序或 partition 未同步更新。但未加密 SHA-256 不是 MAC/signature，能寫檔的攻擊者仍可重算，因此不構成 tamper-proof audit log。</td></tr>
-    </tbody>
-</table>
+<ul>
+    <li><strong>模型視角（Active-Context Cut）</strong>：先保留最近 6 則訊息，再往前退到最近的 <code>user</code> 邊界，避免把一組剛做到一半的 assistant / tool 對話硬生生切開。切點之前的內容（連同先前的舊摘要）送給模型濃縮成一份精簡摘要，保留決策、改動過的檔案、錯誤與下一步。</li>
+    <li><strong>持久層視角（Durable Source Partition）</strong>：開始前先寫入 <code>compactionStarted</code> 鎖定被壓縮與保留的 Entry IDs 與來源雜湊（<code>sourceDigest</code>）；成功後才寫入帶有摘要與保留尾端的 <code>compaction</code> entry。因為壓縮本身也走 <code>driveSession()</code>，如果在壓縮途中崩潰或按 <code>Esc</code>，系統依然能乾淨復原或取消。</li>
+</ul>
 
-<h2 id="hands-on">動手驗證 (Hands-on Lab)</h2>
+<h2 id="auto-compact">達門檻自動壓縮：不打斷心流的保護傘</h2>
 <p>
-    執行決定性的中斷與壓縮回歸測試：
+    在真實開發過程裡，工程師很少會記得在視窗爆掉前手動輸入 <code>/compact</code>。在持久化 Session 路徑中，四個語言版本因此在接受新輸入前加了一道自動觸發機制：當最近一次模型請求的 prompt tokens 達到 <code>100,000</code> 時，會先自動跑一次與 <code>/compact</code> 相同的壓縮流程，再送出這次的新任務（Rust 若未掛載 <code>Session</code>，則走不帶自動壓縮的獨立記憶體迴圈）。
+</p>
+<p>
+    這裡有兩個很體貼的失敗邊界設計：如果自動壓縮因模型錯誤而失敗，失敗本身會如實記進 Session，但使用者的提示詞仍會以未壓縮狀態照常送出，不卡死工作；反過來，如果使用者在自動壓縮途中主動按 <code>Esc</code>，系統會尊重取消意圖，<strong>不會</strong>接著送出新提示詞。
 </p>
 
-<pre data-lang="sh"><code># 1. 執行 TypeScript 的中斷與壓縮整合測試
-cd typescript
+<h2 id="hands-on">動手驗證取消與壓縮契約</h2>
+<pre data-lang="sh"><code>cd typescript
 node --import tsx --test --test-name-pattern="abort|compaction" tests/index.test.ts
 
-# 2. 檢視官方持久化 Fixtures 中的 abort 與 compaction 事實
 cd ..
 grep -R 'abortRequested\|compactionStarted\|sourceDigest' schemas/session/fixtures | head -20</code></pre>
 
-<p class="bridge">
-    至此，我們已經構建出一個能在已定義的錯誤、崩潰與中斷情境下復原，並透過有損摘要控制 Active Context 成長的 Agent 核心。但我們該如何建立<strong>自動化測試體系</strong>？如何監控<strong>生產環境指標</strong>？又該如何劃定 <strong>MCP 與多租戶的最高安全防線</strong>？最後一章我們將全面走向 <strong>Production 實戰</strong>。
-</p>
-
 <aside class="note">
-    <strong>閱讀原始碼</strong>　
-    <a href="https://github.com/geminixiang/tiny-agent/blob/main/typescript/src/index.ts#L942">TypeScript Durable <code>compact()</code> 實作</a>、
-    <a href="https://github.com/geminixiang/tiny-agent/blob/main/docs/compaction-comparison.md">主流 Agent 壓縮機制深度對比</a>、
-    <a href="https://github.com/geminixiang/tiny-agent/blob/main/docs/multi-tenant-threat-model.md#5-tenant-state-and-audit-store">多租戶 Threat Model：JSONL 不是合規 Audit Proof</a>。
+    <strong>對照正式程式碼</strong>
+    <code>abort()</code>、<code>settleOperation()</code>、<code>autoCompact()</code> 與 <code>compact()</code> 皆位於 <a href="https://github.com/geminixiang/tiny-agent/blob/main/typescript/src/index.ts"><code>typescript/src/index.ts</code></a>；主流壓縮機制對比見 <a href="https://github.com/geminixiang/tiny-agent/blob/main/docs/compaction-comparison.md"><code>docs/compaction-comparison.md</code></a>。
 </aside>
+
+<p class="bridge">
+    第三部結束時，我們已經把單機上的可靠執行補齊：意圖落盤、純函式復原、取消競爭與自動壓縮。最後一部（第 8、9 章）我們把鏡頭拉遠到團隊與生產環境：先看<strong>測試金字塔與多租戶安全隔離</strong>，再以<strong>Committed Lifecycle 與 Phoenix 追蹤</strong>收束全書。
+</p>

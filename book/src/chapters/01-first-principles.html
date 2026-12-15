@@ -1,54 +1,35 @@
 <p class="lead">
-    <strong>一句話掌握本章核心</strong>：在 tiny-agent 的工程模型中，單次模型推論不自行保存應用程式對話。Agent Runtime 則以「<strong>接收目標 → 呼叫模型 → 執行工具 → 寫回觀測 → 再判斷</strong>」形成閉環。本流程與 OODA 的概念相近，但不是 OODA 原典的四階段定義。OODA 正確順序是 Observe → Orient → Decide → Act。
+    只呼叫一次 LLM，你得到的是一個文字產生器；把模型放進一個會根據提議執行工具、把觀測結果寫回對話再繼續判斷的迴圈，它才成為 Agent。這章從最精簡的閉環切入，看清楚 tiny-agent 的心臟究竟長什麼樣子。
 </p>
 
-<h2 id="llm-is-not-agent">LLM 不是 Agent</h2>
+<h2 id="llm-is-not-agent">從純推論函式到閉環控制系統</h2>
 <p>
-    在計算機模型中，單次 LLM 呼叫可以高度抽象為純函式：<code>output = model(messages)</code>。
-</p>
-<p>
-    對 tiny-agent 使用的 OpenRouter Chat Completions 配接器而言，模型推論不自行記住上一次呼叫，也不直接具備讀檔、編譯或連網的 OS 權限。Host 會在下一次 Request 重送選入的 Messages。其他 Endpoint 也可能提供 Server-managed Conversation State，因此這是本專案的配接模式，不是所有 Model API 的普遍限制。
+    單次模型呼叫很像純函式：送入一組訊息，換回一段文字或幾個工具提議，結束後對外部世界不留任何痕跡。Agent Runtime 改變的不是模型本身，而是外層的控制流程——它維護一份不斷累積的對話紀錄，把模型的提議轉成真實的檔案讀寫與指令執行，再把結果餵回下一次推論，直到模型不再需要工具或任務被中止。
 </p>
 
 <figure class="diagram-embed" id="fig-01-llm-vs-agent" aria-labelledby="fig-01-llm-vs-agent-caption">
     <img src="<!-- ASSET:01-llm-vs-agent.png -->" alt="LLM 純函式與 Agent 閉環控制系統對比圖" loading="lazy" />
     <figcaption id="fig-01-llm-vs-agent-caption">
-        圖 1：LLM 與 Agent 的工程邊界——模型負責根據有效 Context 產生輸出。Agent 則以 Transcript、Session 狀態與 Tool 副作用形成閉環系統。
+        圖 1：純模型呼叫與 Agent 閉環的差異。模型只負責推論，迴圈、狀態與副作用全部由 Runtime 掌控。
     </figcaption>
 </figure>
 
-<table>
-    <thead>
-        <tr><th>比較維度</th><th>純大型語言模型 (LLM)</th><th>智能代理 (Agent)</th></tr>
-    </thead>
-    <tbody>
-        <tr><td><strong>計算本質</strong></td><td>可近似為推論函式 <code>f(context) -&gt; distribution/output</code></td><td>以狀態機為核心的閉環控制系統 (Control Loop)</td></tr>
-        <tr><td><strong>狀態延續</strong></td><td>模型不自行保存 tiny-agent 的對話。Endpoint 也可能提供 Server-managed State</td><td>本專案由 Host 的 Messages、Durable Session 與 Operation State 維持</td></tr>
-        <tr><td><strong>環境副作用</strong></td><td>零（僅產生字串或 JSON 資料）</td><td>有（透過 Tool Adapter 執行真實 I/O 與 Shell 命令）</td></tr>
-        <tr><td><strong>終止條件</strong></td><td>產生 Stop Token、達到長度上限或 Provider 中止</td><td>正常情況是沒有 Tool Calls 且有非空答案。也可能因取消、截斷、Provider Error 或 Runtime Failure 結束</td></tr>
-    </tbody>
-</table>
-
-<h2 id="minimal-loop">教學用核心閉環 (Canonical Agent Loop)</h2>
+<h2 id="minimal-loop">最小核心閉環（Canonical Agent Loop）</h2>
 <p>
-    以下是教學用的 Canonical Loop 偽碼，保留「模型提出下一步、Host 執行工具並回填觀測」的核心資料流。生產實作仍需加入持久化、錯誤處理、取消與輸出邊界，Tool Calls 也可依協定與安全需求選擇循序或平行執行：
+    撇開持久化、取消與監控不談，任何 coding agent 的骨架都可以收斂成下面這段迴圈。它沒有任何「修 Bug」或「重構」的寫死規則，只做機械式的排程：呼叫模型 → 檢查有沒有工具提議 → 執行工具並寫回觀測 → 回到頂端再問一次模型。
 </p>
 
 <pre data-lang="ts"><code>async function runAgentLoop(userText: string): Promise&lt;string&gt; {
-    // 1. 初始化對話歷史，寫入使用者目標
     messages.push({ role: "user", content: userText });
 
     for (;;) {
-        // 2. 呼叫模型，注入當前累積的所有 messages 與可用 tools 定義
         const answer = await callModel(messages, toolDefinitions);
         messages.push(answer);
 
-        // 3. 終止判斷：如果模型沒有要求呼叫 Tool，代表推論完畢，回傳最終文字
         if (!answer.tool_calls?.length) {
             return answer.content;
         }
 
-        // 4. 副作用執行：循序執行模型要求的 Tool，並將結果以 role: "tool" 寫回
         for (const call of answer.tool_calls) {
             const result = await tools[call.name].execute(call.arguments);
             messages.push({
@@ -57,38 +38,14 @@
                 content: result,
             });
         }
-        // 5. 回到迴圈頂端，攜帶包含 Tool Results 的最新 messages 再次呼叫模型
     }
 }</code></pre>
 
 <figure class="diagram-embed" id="fig-01-agent-loop-flow" aria-labelledby="fig-01-agent-loop-flow-caption">
     <img src="<!-- ASSET:01-agent-loop-flow.png -->" alt="教學用 Agent 核心閉環流程圖" loading="lazy" />
     <figcaption id="fig-01-agent-loop-flow-caption">
-        圖 2：最小 Agent 閉環的狀態機流程——推論、工具派發、執行守衛與 Append-only 寫回。
+        圖 2：最小閉環的控制流。每次工具執行完畢後，觀測結果會以 append-only 方式追加回對話，驅動下一輪判斷。
     </figcaption>
-</figure>
-
-<figure class="step-flow" id="fig-01-loop" aria-labelledby="fig-01-loop-caption">
-    <ol>
-        <li>
-            <span class="step-label">messages</span>
-            <p>模型對話的主要延續狀態</p>
-        </li>
-        <li class="step-arrow" aria-hidden="true">→</li>
-        <li><span class="step-label">model(messages)</span></li>
-        <li class="step-arrow" aria-hidden="true">→</li>
-        <li class="step-decision">
-            <span class="step-label">有 tool_calls？</span>
-            <span class="step-exit">否 → 回傳 final answer，結束</span>
-            <span class="step-continue">是 → 執行 tool</span>
-        </li>
-        <li class="step-arrow" aria-hidden="true">→</li>
-        <li><span class="step-label">依名稱找到 tool 並執行</span></li>
-        <li class="step-arrow" aria-hidden="true">→</li>
-        <li><span class="step-label">把 tool result 寫回 messages</span></li>
-        <li class="step-loop-back"><span aria-hidden="true">↻</span> 以更新後的 messages 再呼叫 model(messages)</li>
-    </ol>
-    <figcaption id="fig-01-loop-caption">圖 2：Canonical Agent Loop——上面教學偽碼的控制流程。</figcaption>
 </figure>
 
 <figure class="data-anim" id="fig-01-data" aria-labelledby="fig-01-data-caption">
@@ -100,7 +57,7 @@
         <li class="anim-arrow a1" aria-hidden="true">→</li>
         <li class="anim-node s2">
             <span class="anim-title">model(messages)</span>
-            <span class="anim-data">此偽碼每次重送 messages。完整 Runtime 另有 Session、設定與 Operation 狀態</span>
+            <span class="anim-data">送出目前訊息與工具定義</span>
         </li>
         <li class="anim-arrow a2" aria-hidden="true">→</li>
         <li class="anim-node s3">
@@ -110,116 +67,79 @@
         <li class="anim-arrow a3" aria-hidden="true">→</li>
         <li class="anim-node s4">
             <span class="anim-title">執行 read</span>
-            <span class="anim-data">result = "…檔案內容…"</span>
+            <span class="anim-data">Host 讀檔並回傳受限輸出</span>
         </li>
         <li class="anim-arrow a4" aria-hidden="true">→</li>
         <li class="anim-node s5">
-            <span class="anim-title">result 寫回 messages</span>
+            <span class="anim-title">result 寫回</span>
             <span class="anim-data">messages = [<span class="chip">user</span><span class="chip">assistant</span><span class="chip keep">tool</span>]</span>
         </li>
         <li class="anim-arrow a5" aria-hidden="true">→</li>
         <li class="anim-node s6">
-            <span class="anim-title">再次 model(messages)</span>
-            <span class="anim-data">這次看得到 tool result，回 final answer</span>
+            <span class="anim-title">再次推論</span>
+            <span class="anim-data">模型看見檔案內容，產出最終答案</span>
         </li>
     </ol>
     <figcaption id="fig-01-data-caption">
-        動圖 1：同一個迴圈換成資料視角——<code>messages</code> 陣列如何隨時序單調遞增。
+        動圖 1：資料流視角——<code>messages</code> 陣列如何在迴圈裡隨時間單調遞增。
     </figcaption>
 </figure>
 
+<h2 id="why-coding-agent">為什麼選這四個內建 Coding 工具？</h2>
 <p>
-    這段程式碼完全不包含任何「修復 Bug」或「分析商業營收」的特定領域規則。它只專注於<strong>機械式的狀態排程</strong>：呼叫模型 → 派發能力 → 保存結果 → 決定是否迭代。
-</p>
-
-<h2 id="why-coding-agent">Coding Agent 的四個基本原子能力</h2>
-<p>
-    tiny-agent 選擇以下四個 Built-in Tools 作為常用的 Coding 能力。這是本專案的介面設計，而不是可證明的最小集合：單一 Shell Tool 也可能完成多種工作，較完整的產品則可能另需 Search、VCS 或遠端工具。
+    tiny-agent 內建四個核心開發工具：<code>read</code>、<code>write</code>、<code>edit</code> 與 <code>bash</code>（再加上第 3 章會談的背景行程 <code>bg</code>）。這並不是數學意義上的最小集合——單靠一個 <code>bash</code> 其實也能完成讀寫——但拆開來有明確的工程考量：
 </p>
 
 <table>
     <thead>
-        <tr><th>核心工具名稱</th><th>本質功能</th><th>系統對應操作</th><th>安全性考量</th></tr>
+        <tr><th>工具</th><th>存在的理由與設計取捨</th></tr>
     </thead>
     <tbody>
-        <tr><td><code>read</code></td><td>讀取 UTF-8 檔案內容</td><td>Node <code>readFile()</code> 後分頁回傳</td><td>限制回傳為 2,000 行 / 50KB。目前會先讀完整檔案，且不做 CWD 路徑限制</td></tr>
-        <tr><td><code>write</code></td><td>建立新檔或覆寫檔案</td><td>Node <code>writeFile()</code></td><td>會直接覆寫且可操作 CWD 外路徑，呼叫者與部署層須提供授權與隔離</td></tr>
-        <tr><td><code>edit</code></td><td>針對指定字串區段精準置換</td><td>精確字串比對與取代 (Exact Match)</td><td>要求每個目標在原檔恰好出現一次且 Edit 不重疊</td></tr>
-        <tr><td><code>bash</code></td><td>執行外部指令、編譯與測試</td><td>Node <code>exec()</code> 經 Shell 啟動子行程 (Child Process)</td><td>有 Timeout 與輸出截斷，但不是 OS Sandbox</td></tr>
+        <tr><td><code>read</code></td><td>分頁並限制輸出大小，避免一個大檔直接撐爆 Context；同時它是唯一可安全重放的唯讀工具。</td></tr>
+        <tr><td><code>write</code></td><td>適合建立新檔或整檔覆寫，不需經過複雜的 shell 跳脫字元。</td></tr>
+        <tr><td><code>edit</code></td><td>要求精確比對且不可重疊的區段替換，降低改錯行或整檔被模型不小心改壞的風險。</td></tr>
+        <tr><td><code>bash</code></td><td>承接編譯、測試與搜尋等開放式工作；設執行逾時與輸出截斷，但本身不是作業系統沙盒。</td></tr>
     </tbody>
 </table>
 
+<h2 id="responsibility">把責任切乾淨：誰該做什麼，誰不該做什麼</h2>
 <p>
-    <strong>工程真實面</strong>：撰寫這個幾十行的 Loop 很容易，真正的挑戰在於<strong>生產環境的可靠性</strong>——當遇到網路錯誤、使用者中途中斷、Token 暴增、程式 Crash 崩潰時，系統如何保持 Transcript 合法且能安全復原？這正是後續章節要解決的核心問題。
-</p>
-
-<h2 id="responsibility">第一性原則的責任邊界分配</h2>
-<p>
-    在設計 Agent 架構時，模組權責劃分必須極度清晰：
+    寫出會動的原型只需要半小時，讓系統在改版半年後還讀得懂，靠的是邊界紀律。tiny-agent 的四個語言實作（TypeScript、Go、Python、Rust）之所以能維持概念同構，正是因為各自守住了相同的五條責任線：
 </p>
 
 <table>
     <thead>
-        <tr>
-            <th>系統層級</th>
-            <th>唯一職責 (Must Do)</th>
-            <th>嚴格禁止 (Must Not Do)</th>
-        </tr>
+        <tr><th>系統層級</th><th>核心職責</th><th>不能越過的界線</th></tr>
     </thead>
     <tbody>
-        <tr>
-            <td><strong>Model (大腦)</strong></td>
-            <td>根據目前上下文判斷下一步，產出自然語言或 Tool Call 提議</td>
-            <td>直接取得系統憑證、直接操作 OS 硬體</td>
-        </tr>
-        <tr>
-            <td><strong>Agent Runtime (心臟)</strong></td>
-            <td>調度迴圈、管理 Message 狀態機、捕捉例外</td>
-            <td>不應無意間耦合本可由 Tool / Workflow 模組承擔的領域政策。這是 tiny-agent 的設計取捨</td>
-        </tr>
-        <tr>
-            <td><strong>Tool Adapter (手腳)</strong></td>
-            <td>驗證參數、執行具體 I/O、捕獲錯誤並格式化回傳</td>
-            <td>超越 Host 授權邊界發動未定義的副作用</td>
-        </tr>
-        <tr>
-            <td><strong>Session / WAL (記憶)</strong></td>
-            <td>Append-only 持久化記錄事件，支援 Crash 復原</td>
-            <td>在復原時盲目猜測未記錄的外部副作用狀態</td>
-        </tr>
-        <tr>
-            <td><strong>CLI / Host (外殼)</strong></td>
-            <td>提供使用者互動介面與 Plugin Allowlist。生產部署另須配置 OS Sandbox、資源與網路邊界</td>
-            <td>將部署安全責任推卸給模型。tiny-agent CLI 本身不建立 Container 或 VM Sandbox</td>
-        </tr>
+        <tr><td><strong>Model</strong></td><td>根據有效上下文提出推理或工具呼叫</td><td>不直接持有憑證，也不直接觸碰作業系統</td></tr>
+        <tr><td><strong>Agent Runtime</strong></td><td>驅動迴圈、維護合法狀態與處理取消</td><td>不硬編碼特定專案或業務流程</td></tr>
+        <tr><td><strong>Tool Adapter</strong></td><td>驗證輸入、執行副作用、限制輸出並回報錯誤</td><td>不繞過 Host 允許清單發動未授權行為</td></tr>
+        <tr><td><strong>Session</strong></td><td>以 append-only 紀錄保存意圖與結果</td><td>復原時絕不猜測未記錄的外部副作用</td></tr>
+        <tr><td><strong>CLI / 部署層</strong></td><td>提供介面、工具白名單與外層沙盒隔離</td><td>不把安全責任外包給模型的提示詞</td></tr>
     </tbody>
 </table>
 
 <aside class="note">
-    <strong>閱讀原始碼</strong>　<a href="https://github.com/geminixiang/tiny-agent/blob/main/typescript/src/index.ts">TypeScript <code>Agent.runAgentLoop()</code></a> 是本閉環的 Reference Implementation。使用函式名稱搜尋可避免行號隨版本漂移。
+    <strong>對照正式程式碼</strong>
+    TypeScript 是本書的主要閱讀入口：可以先翻開 <a href="https://github.com/geminixiang/tiny-agent/blob/main/typescript/src/index.ts"><code>typescript/src/index.ts</code></a> 的 <code>Agent.runAgentLoop()</code>。實際正式程式比上面的教學偽碼多了一層 Session 驅動，這部分我們會在第三部完整展開。
 </aside>
 
-<aside class="note">
-    <strong>術語來源</strong>　OODA 的原典四階段為 Observe、Orient、Decide、Act。參見 Air University Press 收錄的 John Boyd <a href="https://www.airuniversity.af.edu/Portals/10/AUPress/Books/B_0151_BOYD_DISCOURSE_WINNING_LOSING.PDF"><cite>A Discourse on Winning and Losing</cite></a>。本章 Agent Loop 是軟體資料流，不把「Loop」冒充 OODA 的一個階段。
-</aside>
-
-<h2 id="hands-on">動手驗證 (Hands-on Lab)</h2>
+<h2 id="hands-on">動手感受工具邊界</h2>
 <p>
-    請在終端機中實際執行以下指令，觀察 Tool 邊界如何約束 Agent 的行為（需配置 <code>OPENROUTER_API_KEY</code>）：
+    在設定好 <code>OPENROUTER_API_KEY</code> 後，用下面兩道指令觀察同一個 Agent 在不同 <code>--plugin</code> 白名單下的行為差異：
 </p>
 
-<pre data-lang="sh"><code># 1. 賦予 read 權限：Agent 能夠讀取 README 並正常回答
-tiny-ts --plugin read "讀取 README.md，說明 agent loop"
+<pre data-lang="sh"><code>tiny-ts --plugin read "讀取 README.md，用三句話說明 tiny-agent"
 
-# 2. 在拋棄式目錄中只賦予 write。Request 不會出現 read Tool Schema
 scratch=$(mktemp -d)
-printf '# disposable fixture\n' > "$scratch/README.md"
-(cd "$scratch" && tiny-ts --plugin write "不要修改檔案。若無法讀取 README.md，說明缺少哪個工具")</code></pre>
+printf '# disposable fixture\n' &gt; "$scratch/README.md"
+(cd "$scratch" &amp;&amp; tiny-ts --plugin write "不要修改檔案。若無法讀取 README.md，說明缺少哪個工具")</code></pre>
 
 <p>
-    <strong>核心收穫</strong>：Agent 的可派發能力由本次 Request 中 Host 實際注入並支援的 Tool Schemas 決定。第二個命令可驗證 Runtime 不會派發未啟用的 <code>read</code>。模型是否以特定措辭拒絕仍具非確定性，不能把自然語言反應當成權限測試。
+    第二道指令送出的請求根本不含 <code>read</code> 的 Schema，Runtime 也不會派發未啟用的工具。注意這示範的是 Host 端的能力控制——我們驗證的是「Runtime 拒絕派發」，而不是寄望模型一定用特定措辭回答。
 </p>
 
 <p class="bridge">
-    上方教學偽碼若只有 Heap 中的 <code>messages</code>，Process 結束便會失去狀態。但本 repo 的 TypeScript reference implementation 已要求 <code>SessionStore</code>，並在 Run、Model Attempt、Assistant Message 與 Tool Result 等邊界 Append JSONL Facts。下一章先探討 <strong>Message 的規範化 (Normalization) 與 Provider Adapter</strong>，再於後續章節完整說明 Durable Session。
+    有了最小閉環之後，第一個會撞上的真實坑出現在 <code>callModel()</code> 的邊界：Provider 回傳的 JSON 往往夾帶額外欄位、截斷狀態或畸形工具參數。下一章我們來建立 <strong>Provider 正規化防線</strong>，守住 Transcript 的純淨度。
 </p>

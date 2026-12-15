@@ -1,181 +1,120 @@
 <p class="lead">
-    <strong>一句話掌握本章核心</strong>：LLM 只能「提議行動（Propose Action）」，只有 <strong>Tool</strong> 才能對真實作業系統產生「副作用（Side Effects）」。Tool 介面是 Agent 的能力端點、測試表面，更是關鍵的<strong>安全防線</strong>。
+    模型只能提議行動，真正會改寫檔案、啟動子行程或呼叫外部服務的，是 Tool。一個設計良好的 Tool 介面不只是功能擴充點，它同時決定了整個系統的測試成本、錯誤語意與安全邊界。
 </p>
 
-<h2 id="interface">小而深的 Tool 介面設計</h2>
+<h2 id="interface">小而深的 Tool 介面</h2>
 <p>
-    在 TypeScript reference implementation 中，核心 Runtime 不需要知道某個 Tool 背後是本機讀檔、查詢資料庫還是遠端 MCP。它只依賴一個極小且深（Deep Interface）的契約：
+    在 tiny-agent 的 TypeScript 參考實作裡，核心迴圈不需要知道某個工具背後是本機讀檔、背景行程還是遠端 MCP 伺服器——它只依賴一個極小的 <code>Tool</code> 契約。這種把定義、重放語意與執行函式放在同一處的高內聚設計，能直接避免「改了實作卻忘了改 Schema」的漂移。
 </p>
 
 <pre data-lang="ts"><code>export type Tool = {
-    name: string;                                                // 工具唯一名稱（供模型識別）
-    description: string;                                         // 語意描述（引導模型何時呼叫）
-    parameters: Record&lt;string, unknown&gt;;                         // JSON Schema 格式參數規範
-    replay?: "safe" | "never";                                   // 崩潰復原重放策略
-    replayKey?: string;                                          // 復原時比對的實作版本金鑰
-    definitionIdentity?: string;                                 // 遠端 adapter 定義身分
-    execute(args: ToolArgs, signal?: AbortSignal): Promise&lt;string&gt;; // 具體執行函式
+    name: string;
+    description: string;
+    parameters: Record&lt;string, unknown&gt;;
+    replay?: "safe" | "never";
+    replayKey?: string;
+    definitionIdentity?: string;
+    execute(args: ToolArgs, signal?: AbortSignal): Promise&lt;string&gt;;
 };</code></pre>
 
-<!-- [IMAGE_PROMPT_START]
-【圖片位置】：03-tools / Tool 派發與安全守衛架構圖
-【圖片形式】：結構化架構圖 (Component & Boundary Diagram)
-【核心概念】：模型產出 Tool Call 提議，經過 Runtime 守衛驗證後發動真實 OS 呼叫
-【視覺元素】：
-  1. 上方：LLM JSON Proposal（例如 { name: "read", arguments: { path: "..." } }）
-  2. 中央：Tool Dispatcher & Runtime Guard（包含 Arguments 非空校驗、型別邊界檢查、Timeout AbortSignal 控制）
-  3. 下方：具體 Tool 實作層（Built-in Filesystem、Bash Child Process、Background Process Manager、MCP Client）
-  4. 旁邊特別標註：Replay Policy 標記（Safe vs. Never）如何決定 Crash Recovery 行為。
-【AI 繪圖/SVG Prompt】：
-"Technical software architecture diagram of AI Agent Tool execution pipeline. Top shows JSON tool call from LLM. Center shows 'Tool Dispatch Seam & Runtime Guard' with validation checks and AbortSignal timeout. Bottom shows four concrete tool adapters: 'Read/Write/Edit', 'Bash Process', 'Background Manager (bg)', and 'MCP Client'. Clear arrows, high contrast, clean vector style on white background."
-[IMAGE_PROMPT_END] -->
-<figure class="diagram-embed">
-    <img src="<!-- ASSET:03-tool-pipeline.png -->" alt="LLM Tool 呼叫經由 Dispatch Seam 與 Runtime Guard 驗證後派發至具體 Tool 實作" loading="lazy" />
-    <figcaption>圖 3.1：Tool 派發與安全守衛管線——模型僅提議行動，Runtime Guard 控制副作用邊界。</figcaption>
+<p>
+    Go、Python 與 Rust 版本為了保持教學程式碼直接，保留了集中的定義清單與派發函式，再靠跨語言契約測試確保定義、派發與執行期守衛同步。介面組織方式可依語言慣例微調，但「核心迴圈不依賴具體工具實作」的邊界四語言完全一致。
+</p>
+
+<figure class="step-flow" id="fig-03-tool-pipeline" aria-labelledby="fig-03-tool-pipeline-caption">
+    <ol>
+        <li><span class="step-label">LLM Tool Call</span><p class="crash-note"><code>function.name</code> 與 JSON 字串參數</p></li>
+        <li class="step-arrow" aria-hidden="true">→</li>
+        <li><span class="step-label">Dispatch &amp; Guard</span><p class="crash-note">允許清單、JSON 物件與欄位驗證、逾時與取消信號</p></li>
+        <li class="step-arrow" aria-hidden="true">→</li>
+        <li><span class="step-label">Tool Adapter</span><p class="crash-note"><code>read</code>／<code>write</code>／<code>edit</code>、<code>bash</code>、<code>bg</code> 或 MCP</p></li>
+        <li class="step-arrow" aria-hidden="true">→</li>
+        <li><span class="step-label">Tool Result</span><p class="crash-note">受限輸出或錯誤訊息寫回 <code>role: "tool"</code></p></li>
+    </ol>
+    <figcaption id="fig-03-tool-pipeline-caption">
+        圖 1：Tool 派發與守衛管線。模型回傳的呼叫提議必須先通過允許清單、執行期參數驗證與取消／逾時包裝，才會真正觸碰作業系統或遠端 MCP 伺服器。
+    </figcaption>
 </figure>
 
-<h2 id="locality">高內聚原則：Schema 與 Execute 必須合一</h2>
+<h2 id="validation">JSON Schema 是說明書，不是防線</h2>
 <p>
-    <strong>TypeScript reference 的取捨</strong>：將 JSON Schema、replay 宣告與 <code>execute</code> 放在同一物件，可降低定義與實作漂移。Go、Python、Rust 的教學版為保持直接，仍有集中 definitions 與 dispatcher。若採此形式，就必須以 contract tests 持續核對 schema、派發與 runtime guard，而不能假設兩者自然同步。
+    許多人第一次寫 Agent 時，會誤以為「既然已經提供 JSON Schema，工具函式直接拿 <code>args.path</code> 來用就好」。但模型產生的參數永遠是不可信的外部輸入：它可能傳來 <code>null</code>、陣列、型別錯誤的欄位，甚至根本不在本次允許清單內的工具名稱。
+</p>
+<p>
+    因此 tiny-agent 把驗證拆成兩層：進入工具前先確認參數是合法 JSON Object 且工具存在；進入內建工具後再逐欄檢查型別與邊界。至於 MCP 遠端工具，Host 會先確認參數為物件並限制 Schema 大小與深度，細部欄位驗證則交由遠端 MCP 伺服器依其 <code>inputSchema</code> 負責。
 </p>
 
-<pre data-lang="ts"><code>// 推薦做法：將定義、守衛與實作高內聚封裝
-const readTool: Tool = Object.freeze({
-    name: "read",
-    replay: "safe",
-    replayKey: "builtin:read:v1",
-    description: "Read a UTF-8 text file with paging and size bounds.",
-    parameters: {
-        type: "object",
-        properties: {
-            path: { type: "string", description: "Path to the file" },
-            offset: { type: "integer", minimum: 1 },
-            limit: { type: "integer", minimum: 1 },
-        },
-        required: ["path"],
-    },
-    execute: trustedReadExecute,
-});</code></pre>
-
-<aside class="note">
-    <strong>安全邊界：目前 File Tools 沒有 CWD containment</strong><br>
-    tiny-agent 的 <code>read</code>、<code>write</code>、<code>edit</code> 接受 cwd 外絕對路徑，也會跟隨 symlink。CLI 本身不建立 Docker、gVisor、namespace 或其他 OS sandbox。單純以字串前綴檢查 <code>/workspace</code> 確實會遭遇正規化、symlink 與 TOCTOU 問題，但這不代表應用程式永遠無法做安全解析：Linux <code>openat2()</code> 的 <code>RESOLVE_BENEATH</code>、<code>RESOLVE_IN_ROOT</code>、<code>RESOLVE_NO_SYMLINKS</code> 可提供 kernel-assisted 限制。敵對或多租戶工作仍應由外層 <strong>Execution Capsule</strong> 限定檔案系統、行程、資源與網路（詳見第 8 章）。
+<aside class="note" id="note-bash-exit">
+    <strong>分清楚「工具呼叫成功」與「指令退出碼為 0」</strong>
+    內建工具遇到參數不合法或檔案 I/O 失敗會直接拋錯；但 <code>bash</code> 在指令回傳非零 exit code、逾時或輸出遭截斷時，會把結果整理成文字回傳給模型，好讓模型接著修正錯誤。因此監控事件裡的 <code>ok: true</code> 只代表 adapter 正常結算，不等同於 shell 指令 exit 0。
 </aside>
 
-<h2 id="validation">JSON Schema 不等於 Runtime Validation</h2>
+<aside class="note">
+    <strong>檔案工具刻意不做字串前綴沙盒</strong>
+    tiny-agent 的 <code>read</code>、<code>write</code>、<code>edit</code> 接受工作目錄外的絕對路徑，也會跟隨 symlink。用字串前綴檢查路徑既容易被符號連結與 TOCTOU 繞過，也容易給人「已經安全了」的錯覺。真正的隔離應交給外層的容器或虛擬機（第 8 章會詳談 Execution Capsule）。
+</aside>
+
+<h2 id="background-processes">為什麼還需要背景行程工具 <code>bg</code>？</h2>
 <p>
-    <strong>TL;DR</strong>：JSON Schema 是「給模型看的說明書」，而不是「程式碼守衛」。模型產生的 JSON 參數永遠是<strong>不受信任的外部輸入</strong>。
+    標準 <code>bash</code> 是同步等待指令結束並回收輸出，並設有逾時上限。這對跑編譯或測試非常合適，卻無法啟動一個常駐的開發伺服器（例如 <code>npm run dev</code>）——不是把整個回合卡死到逾時，就是把終端機輸出塞爆。
+</p>
+<p>
+    <code>bg</code> 把長期服務獨立成可管理的背景生命週期，支援 <code>start</code>、<code>list</code>、<code>status</code>、<code>logs</code> 與 <code>stop</code>，並把紀錄與日誌分別寫在工作目錄的 <code>.tiny-agent/bg/&lt;id&gt;.json</code> 與 <code>.log</code>。停止時先送 <code>SIGTERM</code>，等待寬限期後仍存活才送 <code>SIGKILL</code>。
 </p>
 
-<table>
-    <thead>
-        <tr><th>模型可能回傳的畸形參數</th><th>常見破壞後果</th><th>Host Runtime Guard 正確防線</th></tr>
-    </thead>
-    <tbody>
-        <tr><td><code>null</code> 或 <code>[]</code>（非物件）</td><td>解構時拋出 <code>TypeError: Cannot read property</code></td><td>進入派發前強制校驗 <code>typeof args === "object" && args !== null</code></td></tr>
-        <tr><td>型別錯亂（如 <code>{"command": 42}</code>）</td><td>底層 OS 指令執行函式型別崩潰</td><td>在 Tool 內部進行精確型別 Assertion</td></tr>
-        <tr><td>以成功回傳值承載失敗文字</td><td>若監控只看 Promise 是否 reject，可能把失敗記成成功</td><td>先定義清楚 adapter 契約。多數 builtin 參數／I/O 錯誤會 <code>throw</code>。但目前 <code>bash</code> 的 non-zero exit、timeout 與輸出上限會回傳文字，因此其 <code>tool.completed.ok</code> 只代表 adapter 已正常 settle，不等同 shell command exit 0</td></tr>
-    </tbody>
-</table>
-
-<p>
-    三種邊界不可混為一談：provider 的 strict function calling（若啟用）約束模型產生的 arguments。tiny-agent builtin tools 另做逐欄 runtime guard。MCP adapter 目前只在 Host 端確認 arguments 是 object 並限制 schema 大小／深度，實際欄位驗證仍由遠端 MCP server 依其 <code>inputSchema</code> 負責。即使 provider 支援 strict mode，Host 與 Tool 邊界仍應把輸入視為不可信。
-</p>
-
-<h2 id="background-processes">背景行程管理：為什麼需要 <code>bg</code> 工具？</h2>
-<p>
-    在開發環境中，工程師經常需要啟動持久運行的後端服務（如 <code>npm run dev</code>、Python Flask、Go API）。
-</p>
-
-<table>
-    <thead>
-        <tr><th>比較項目</th><th>標準 <code>bash</code> 工具</th><th>背景行程 <code>bg</code> 工具</th></tr>
-    </thead>
-    <tbody>
-        <tr><td><strong>執行語意</strong></td><td>同步等待命令結束，收集並回傳 stdout/stderr</td><td>非同步啟動行程，短暫確認存活後立即回傳 PID</td></tr>
-        <tr><td><strong>持久伺服器適用性</strong></td><td>會等待命令結束，預設 120 秒 timeout，不適合直接承載長期服務</td><td>適合在目前支援的 POSIX 環境啟動 Dev Server、Watcher。實作依賴 <code>ps</code>、process group 與 Unix signals</td></tr>
-        <tr><td><strong>生命週期控制</strong></td><td>回傳當次 stdout/stderr。被截斷時另存完整輸出檔</td><td>支援 <code>list</code>、<code>status</code>、<code>logs</code>、<code>stop</code>。stop 先送 SIGTERM，等待後仍存活才送 SIGKILL</td></tr>
-    </tbody>
-</table>
-
-<!-- [IMAGE_PROMPT_START]
-【圖片位置】：03-tools / bg 背景行程生命週期與檔案結構圖
-【圖片形式】：狀態機與儲存架構圖 (State Machine & File Structure Diagram)
-【核心概念】：bg 工具透過 .tiny-agent/bg/<id>.json 與 .log 追蹤背景行程生命週期
-【視覺元素】：
-  1. 上方：Action 狀態轉移（start → running → stop / crash → stale / cleanup）
-  2. 下方：工作目錄檔案映射（.tiny-agent/bg/<id>.json 記錄 PID, 啟動時間, 指令。<id>.log 記錄 stdout/stderr）
-  3. 側邊標示：同一個 cwd 下的下一個 tiny-agent 行程可透過 list/status/logs/stop 手動檢視與清理遺留 server。啟動時不會自動掃描接管。
-【AI 繪圖/SVG Prompt】：
-"System architecture diagram of background process manager (bg tool). Top shows process states: 'start' -> 'running' -> 'logs/status' -> 'stop'. Bottom shows local directory structure: '.tiny-agent/bg/<id>.json' (PID, start time, command) and '.tiny-agent/bg/<id>.log' (real-time stream). High contrast, tech textbook aesthetic, emerald green and slate grey accents."
-[IMAGE_PROMPT_END] -->
-<figure class="diagram-embed">
+<figure class="diagram-embed" id="fig-03-bg-lifecycle" aria-labelledby="fig-03-bg-lifecycle-caption">
     <img src="<!-- ASSET:03-bg-lifecycle.png -->" alt="背景行程 bg 工具生命週期狀態機與檔案結構映射圖" loading="lazy" />
-    <figcaption>圖 3.2：背景行程管理——透過狀態機與本機中繼資料追蹤長期運行的服務。</figcaption>
+    <figcaption id="fig-03-bg-lifecycle-caption">
+        圖 2：<code>bg</code> 背景行程生命週期。中繼資料與日誌留在工作目錄內，同目錄的新行程可透過工具主動查詢或停止。
+    </figcaption>
 </figure>
 
-<pre data-lang="json"><code>// bg 工具支援的標準操作契約
-{"action":"start","command":"node backend/server.mjs"} // 啟動並取得 ID
-{"action":"list"}                                      // 列出目前活躍行程
-{"action":"logs","id":"12345","tail":50}               // 抓取最後 50 行日誌
-{"action":"stop","id":"12345"}                         // 安全發送 SIGTERM 關閉</code></pre>
-
-<aside class="note">
-    <strong>Process Identity 與防誤殺設計</strong><br>
-    每個 <code>bg</code> 行程在 <code>.tiny-agent/bg/&lt;id&gt;.json</code> 中記錄 PID、<code>startedAt</code> 與實際查得的 <code>processStartedAt</code>。後續的 list/status/stop 會把目前 OS 行程啟動時間與 <code>processStartedAt</code> 比對。不一致時標成 <code>stale</code> 且不送 signal，以降低 PID 重複使用造成的誤殺風險。這是防護性檢查，不是不可偽造的 process identity，也不會在 CLI 啟動時自動接管舊行程。
-</aside>
-
-<h2 id="mcp">MCP (Model Context Protocol) 的本質</h2>
 <p>
-    <strong>重要觀念</strong>：MCP 在 tiny-agent 架構中<strong>只是另一個 Tool Adapter</strong>，而不是第二個 Agent Loop。
+    背景行程最怕的坑是 <strong>PID 重複使用</strong>：原本的伺服器早已結束，作業系統把同一個 PID 配給了別的無關程式，若只憑 PID 送出停止信號就會誤殺。<code>bg</code> 因此在啟動時一併記錄作業系統回報的行程啟動時間（<code>processStartedAt</code>），後續查詢或停止前先比對；不一致時直接標記為 <code>stale</code> 並拒絕送出信號。
 </p>
 
-<pre data-lang="text"><code>MCP tools/list ──(規格映射)──→ tiny-agent Tool[]
-Tool.execute()  ──(遠端呼叫)──→ MCP tools/call (Streamable HTTP)</code></pre>
-
+<h2 id="mcp">MCP 只是另一個 Tool Adapter</h2>
+<p>
+    引入 Model Context Protocol（MCP）最常見的過度設計，是為了它另起一套第二迴圈、動態套件載入器或權限框架。tiny-agent 採取完全相反的克制路線：<strong>MCP 只是把遠端工具轉接成同一個 <code>Tool</code> 介面的 Adapter</strong>。
+</p>
 <ul>
-    <li><strong>信任目錄</strong>：Catalog 只由本機設定檔注入，URL、API Token、租戶資訊<strong>絕不允許從模型參數中動態載入</strong>。</li>
-    <li><strong>命名空間隔離</strong>：遠端 Tool 名稱在內部進行編碼防止名稱衝突，僅在 TUI 顯示為 <code>mcp:server/tool_name</code>。</li>
+    <li><strong>信任目錄唯一來源</strong>：MCP 伺服器清單只從部署環境指定的 <code>TINY_MCP_CONFIG</code> 載入，不自動掃描專案或家目錄，也絕不允許從 CLI 參數或模型輸入帶入 URL、Token 或任意 Header。</li>
+    <li><strong>憑證不進設定檔</strong>：設定檔只寫環境變數名稱（四語言皆支援 Bearer <code>tokenEnv</code> 與封閉格式的 <code>auth: { type: "metabaseApiKey", tokenEnv }</code>，不接受任意自訂 Header），由執行環境注入實際密鑰。</li>
+    <li><strong>名稱防碰撞</strong>：遠端工具在內部編碼成可逆且防碰撞的供應商安全名稱，只在使用者介面顯示成易讀的 <code>mcp:server/tool</code>；Session 與模型請求裡一律保留編碼後名稱。</li>
+    <li><strong>四語言一致收尾</strong>：TypeScript、Go、Python 與 Rust 皆使用官方 MCP SDK 走 Streamable HTTP（支援版本協商），連線採全有或全無的循序初始化，結束時依反序做 best-effort 關閉，不讓清理錯誤覆蓋原本的執行結果。</li>
 </ul>
 
-<h2 id="replay">Replay Policy：副作用與復原語意</h2>
+<h2 id="replay">Replay Policy：區分可重放與不可重放的副作用</h2>
 <p>
-    當系統崩潰重啟時，哪些 Tool 可以安全地「重新執行（Replay）」？
+    到了第三部談崩潰復原時，系統會面對一個關鍵問題：行程在執行工具到一半死掉了，重開後能不能直接重跑一次？答案取決於工具的 <strong>Replay Policy</strong>，這是寫死在工具實作上的副作用語意，絕不是讓模型自由選擇的參數：
 </p>
 
-<table>
+<table id="replay-table">
     <thead>
-        <tr><th>Replay 宣告</th><th>適用工具</th><th>背後理論與原因</th></tr>
+        <tr><th>宣告</th><th>適用工具</th><th>背後的工程考量</th></tr>
     </thead>
     <tbody>
-        <tr><td><code>safe</code></td><td><strong>內建 <code>read</code> 工具</strong>（精確版本 <code>builtin:read:v1</code>）</td><td>專案策略允許在 implementation identity、replay key 與 environment identity 相符時重跑。它不會寫入目標檔，但檔案可能在兩次讀取間改變，因此不應稱為輸出固定的 pure function。</td></tr>
-        <tr><td><code>never</code></td><td><code>write</code>, <code>edit</code>, <code>bash</code>, <code>bg</code>, <code>MCP</code></td><td>具備外部副作用。崩潰當下無法保證磁碟寫入或網路請求是否已發生，<strong>嚴禁盲目重放</strong>，避免重複發送請求或破壞原始碼。</td></tr>
+        <tr><td><code>safe</code></td><td>僅內建 <code>read</code>（<code>builtin:read:v1</code>）</td><td>不會修改目標檔案；在實作身分與環境相符時允許重讀（注意檔案仍可能在兩次讀取間變動，因此不是純函式，而是專案接受的唯讀重放策略）。</td></tr>
+        <tr><td><code>never</code></td><td><code>write</code>、<code>edit</code>、<code>bash</code>、<code>bg</code>、所有 MCP 工具</td><td>可能已改變磁碟或外部系統；無法確認副作用是否完成前嚴禁盲目重跑，必須改寫中斷紀錄交由模型或人決策。</td></tr>
     </tbody>
 </table>
 
-<h2 id="hands-on">動手驗證 (Hands-on Lab)</h2>
+<h2 id="hands-on">動手驗證工具守衛與路徑邊界</h2>
 <p>
-    執行離線測試，觀察 TypeScript 的 Tool 注入、參數守衛、cwd 外／symlink 行為，以及 Go 的對應檔案工具 contract：
+    透過既有的離線測試，實際確認 TypeScript 與 Go 在工具注入、參數驗證與路徑行為上的契約：
 </p>
 
-<pre data-lang="sh"><code># 1. 驗證 TypeScript 的 Tool 注入與路徑穿透特性
-cd typescript
+<pre data-lang="sh"><code>cd typescript
 node --import tsx --test --test-name-pattern="injected tool|validates tool argument objects|paths outside cwd" tests/index.test.ts
 
-# 2. 驗證 Go 版本的同等檔案工具行為
 cd ../go
 go test ./cmd/tiny-go -run 'TestFilesystemToolsOperateOutsideCwdIncludingSymlinks' -count=1</code></pre>
 
-<p class="bridge">
-    Tool 確立了 Agent 改變世界的能力邊界。但若每次推論都將所有 Tool 定義與龐大專案規則全數塞進模型，會迅速撐爆 Context Window。下一章我們將探討 <strong>Context Engineering 與 Skills 的漸進式載入（Progressive Loading）</strong>。
-</p>
-
 <aside class="note">
-    <strong>原始碼與權威來源</strong>　
-    <a href="https://github.com/geminixiang/tiny-agent/blob/main/typescript/src/tools.ts">TypeScript 內建工具與 Plugin 實作</a>、
-    <a href="https://github.com/geminixiang/tiny-agent/blob/main/typescript/src/mcp.ts">MCP 配接器</a>、
-    <a href="https://modelcontextprotocol.io/specification/2025-06-18/server/tools">MCP Tools 規格（<code>tools/list</code> / <code>tools/call</code>）</a>、
-    <a href="https://platform.openai.com/docs/guides/function-calling#strict-mode">OpenAI Function Calling Strict Mode</a>、
-    <a href="https://man7.org/linux/man-pages/man2/openat2.2.html">Linux <code>openat2(2)</code> 路徑解析限制</a>、
-    <a href="https://github.com/geminixiang/tiny-agent/blob/main/docs/multi-tenant-threat-model.md">tiny-agent 多租戶威脅模型</a>。
+    <strong>對照正式程式碼</strong>
+    內建工具與 <code>bg</code> 位於 <a href="https://github.com/geminixiang/tiny-agent/blob/main/typescript/src/tools.ts"><code>typescript/src/tools.ts</code></a>，MCP 轉接器與設定驗證位於 <a href="https://github.com/geminixiang/tiny-agent/blob/main/typescript/src/mcp.ts"><code>typescript/src/mcp.ts</code></a> 與 <a href="https://github.com/geminixiang/tiny-agent/blob/main/typescript/src/mcp-config.ts"><code>mcp-config.ts</code></a>。
 </aside>
+
+<p class="bridge">
+    工具賦予了 Agent 動手的能力，但如果一開始就把所有專案規範與幾十份領域指南全部塞進請求，模型很快就會迷失在雜訊裡。下一章我們來看 <strong>Context 分層與 Skills 漸進載入</strong>，如何讓每一顆 Token 都花在刀口上。
+</p>
